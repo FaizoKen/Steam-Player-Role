@@ -212,6 +212,12 @@ pub fn validate_ends_at(
 /// lifetime as event hours). With `$3 = false` (late enrolment) the reading
 /// must also be from after the start, so hours played before it never count.
 ///
+/// A game hidden from libraries (a playtest: not in `library_seen_apps`) is
+/// only known from recently-played lists, so a member without an entry for it
+/// hasn't been seen playing yet — that is not zero hours, and baselining them
+/// at 0 would count their whole lifetime once they show up. They wait for a
+/// first entry instead.
+///
 /// Binds: `$1` event id, `$2` member Discord ids, `$3` at start.
 pub const ENROL_SQL: &str = r#"
 INSERT INTO playtime_event_entries (event_id, steam_id, start_minutes, start_at)
@@ -225,6 +231,9 @@ SELECT e.id, la.steam_id,
  WHERE e.id = $1 AND e.ended_at IS NULL
    AND uc.data_hash <> '' AND uc.library_visible
    AND ($3 OR uc.fetched_at >= e.started_at)
+   AND (EXISTS (SELECT 1 FROM library_seen_apps s WHERE s.app_id = e.app_id)
+        OR jsonb_path_exists(uc.owned_games, '$[*] ? (@.appid == $a)',
+                             jsonb_build_object('a', e.app_id)))
 ON CONFLICT DO NOTHING
 "#;
 

@@ -75,7 +75,7 @@ struct PlayerBansResponse {
     players: Vec<PlayerBan>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OwnedGame {
     pub appid: i64,
     pub name: Option<String>,
@@ -111,15 +111,32 @@ struct AppOwnershipInner {
     ownsapp: bool,
     permanent: bool,
     ownersteamid: String,
+    /// In the response since v2; absent means no.
+    #[serde(default)]
+    sitelicense: bool,
 }
 
 pub struct AppOwnership {
+    /// An active license for the app. Steam's docs: checking this alone is
+    /// enough to know the user may play.
     pub owns_app: bool,
-    /// False for temporary licenses (free weekends, timed trials).
+    /// False for temporary access: playtests, free weekends, timed trials.
+    /// Stored for diagnosis; ownership no longer requires it.
     pub permanent: bool,
     /// The account that holds the license — differs from the checked
     /// steam_id when the game is borrowed via Family Sharing.
     pub owner_steam_id: String,
+    /// Access through a PC café, not the member's own license.
+    pub site_license: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecentlyPlayedResponse {
+    response: RecentlyPlayedInner,
+}
+#[derive(Debug, Deserialize)]
+struct RecentlyPlayedInner {
+    games: Option<Vec<OwnedGame>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -390,6 +407,32 @@ impl SteamApiClient {
             owns_app: parsed.appownership.ownsapp,
             permanent: parsed.appownership.permanent,
             owner_steam_id: parsed.appownership.ownersteamid,
+            site_license: parsed.appownership.sitelicense,
         })
+    }
+
+    /// Games played in the last two weeks, with lifetime and two-week
+    /// minutes. Unlike GetOwnedGames this lists playtests and other apps
+    /// Steam keeps out of libraries (checked against a live playtest), so it
+    /// is how their playtime is read. Same visibility rules as the library:
+    /// an empty answer can also mean the member's game details are private.
+    pub async fn get_recently_played_games(
+        &self,
+        steam_id: &str,
+        class: Class,
+    ) -> Result<Vec<OwnedGame>, AppError> {
+        let url = format!(
+            "https://api.steampowered.com/IPlayerService/GetRecentlyPlayedGames/v1/?key={}&steamid={}&count=0",
+            self.api_key, steam_id
+        );
+        let resp: RecentlyPlayedResponse = self
+            .checked_get(&self.quota, class, &url)
+            .await?
+            .json()
+            .await
+            .map_err(|e| {
+                AppError::SteamApi(format!("Failed to parse recently played games: {e}"))
+            })?;
+        Ok(resp.response.games.unwrap_or_default())
     }
 }

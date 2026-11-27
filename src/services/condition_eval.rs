@@ -25,8 +25,22 @@ pub struct GameAchievementRow {
 /// Row from app_ownership_cache table (partner-API CheckAppOwnership)
 pub struct AppOwnershipRow {
     pub owns_app: bool,
+    /// Not used for the decision (see [`owns_via_publisher`]); kept so the
+    /// row says what Steam answered.
+    #[allow(dead_code)]
     pub permanent: bool,
     pub owner_steam_id: String,
+    pub site_license: bool,
+}
+
+/// Whether a partner-API answer means the member owns the app: an active
+/// license (`ownsapp`, which Steam's docs say is all a license check needs),
+/// held by the member themself (not Family Sharing) and not PC café access.
+/// Temporary licenses count — playtest access is one, and requiring a
+/// permanent license left playtesters without their role. Free-weekend
+/// players count while their access lasts.
+pub fn owns_via_publisher(o: &AppOwnershipRow, steam_id: &str) -> bool {
+    o.owns_app && o.owner_steam_id == steam_id && !o.site_license
 }
 
 /// Evaluate all conditions against cached data. All must pass (AND logic).
@@ -64,11 +78,8 @@ fn evaluate_single(
             };
             let expected = condition.value.as_bool().unwrap_or(true);
             let owns = match publisher_ownership.and_then(|m| m.get(app_id.as_str())) {
-                // Partner-API result: works with private libraries. The
-                // license must belong to the linked account (excludes
-                // Family Sharing) and be permanent (excludes free
-                // weekends / timed trials).
-                Some(o) => o.owns_app && o.permanent && o.owner_steam_id == uc.steam_id,
+                // Partner-API result: works with private libraries.
+                Some(o) => owns_via_publisher(o, &uc.steam_id),
                 None => {
                     let app_id_num: i64 = app_id.parse().unwrap_or(0);
                     uc.owned_games.as_array().is_some_and(|games| {
@@ -600,6 +611,15 @@ mod tests {
         permanent: bool,
         owner_steam_id: &str,
     ) -> HashMap<String, AppOwnershipRow> {
+        publisher_ownership_full(owns_app, permanent, owner_steam_id, false)
+    }
+
+    fn publisher_ownership_full(
+        owns_app: bool,
+        permanent: bool,
+        owner_steam_id: &str,
+        site_license: bool,
+    ) -> HashMap<String, AppOwnershipRow> {
         let mut map = HashMap::new();
         map.insert(
             "730".to_string(),
@@ -607,6 +627,7 @@ mod tests {
                 owns_app,
                 permanent,
                 owner_steam_id: owner_steam_id.to_string(),
+                site_license,
             },
         );
         map
@@ -656,9 +677,23 @@ mod tests {
     }
 
     #[test]
-    fn test_publisher_ownership_excludes_temporary_license() {
-        // Free weekend: ownsapp=true but permanent=false.
+    fn test_publisher_ownership_counts_temporary_license() {
+        // Playtest access (seen live: ownsapp=true, permanent=false on the
+        // member's own license) owns the app, as do free weekends while
+        // they last. Steam: checking ownsapp is all a license check needs.
         let ownership = publisher_ownership(true, false, "76561198012345678");
+        assert!(evaluate_conditions(
+            &owns_game_condition(true),
+            &private_library_user_cache(),
+            &sample_achievements(),
+            Some(&ownership)
+        ));
+    }
+
+    #[test]
+    fn test_publisher_ownership_excludes_pc_cafe() {
+        // A café's site license is not the member's own copy.
+        let ownership = publisher_ownership_full(true, false, "76561198012345678", true);
         assert!(!evaluate_conditions(
             &owns_game_condition(true),
             &private_library_user_cache(),

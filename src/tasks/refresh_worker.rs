@@ -123,6 +123,14 @@ struct RefreshNeeds {
     achievement_apps: HashMap<String, HashSet<String>>,
     /// (app_id, publisher_key) → guilds whose links own that pair.
     ownership_pairs: HashMap<(String, String), HashSet<String>>,
+    /// app id → guilds whose links read it from libraries (owns the game,
+    /// total or recent playtime).
+    library_apps: HashMap<i64, HashSet<String>>,
+    /// The library apps no GetOwnedGames answer has ever listed
+    /// (library_seen_apps): playtests and other "Beta" apps Steam keeps out
+    /// of libraries. Their entries are read from recently played instead,
+    /// for members of the guilds that use them.
+    hidden_apps: HashMap<i64, HashSet<String>>,
 }
 
 impl RefreshNeeds {
@@ -130,6 +138,20 @@ impl RefreshNeeds {
         let mut needs = Self::default();
         for (guild_id, conditions, publisher_key) in rows {
             for c in conditions {
+                if matches!(
+                    c.field,
+                    ConditionField::OwnsGame
+                        | ConditionField::GamePlaytime
+                        | ConditionField::RecentPlaytime
+                ) {
+                    if let Some(app) = c.app_id.as_deref().and_then(parse_library_app_id) {
+                        needs
+                            .library_apps
+                            .entry(app)
+                            .or_default()
+                            .insert(guild_id.clone());
+                    }
+                }
                 match c.field {
                     ConditionField::OwnsGame => {
                         needs.need_games = true;
@@ -164,8 +186,22 @@ impl RefreshNeeds {
         needs
     }
 
+    /// Mark which library apps are hidden, given the ones a library has
+    /// listed.
+    fn with_seen(mut self, seen: &HashSet<i64>) -> Self {
+        self.hidden_apps = self
+            .library_apps
+            .iter()
+            .filter(|(app, _)| !seen.contains(*app))
+            .map(|(app, guilds)| (*app, guilds.clone()))
+            .collect();
+        self
+    }
+
     fn needs_guild_scope(&self) -> bool {
-        !self.achievement_apps.is_empty() || !self.ownership_pairs.is_empty()
+        !self.achievement_apps.is_empty()
+            || !self.ownership_pairs.is_empty()
+            || !self.hidden_apps.is_empty()
     }
 
     /// Rough Steam calls per user refresh, used only to size the target
@@ -207,7 +243,26 @@ impl NeedsCache {
                         .into_iter()
                         .map(|(g, c, k)| (g, c.0, k))
                         .collect();
-                    *guard = (Instant::now(), Arc::new(RefreshNeeds::from_rows(&rows)));
+                    let needs = RefreshNeeds::from_rows(&rows);
+                    let apps: Vec<i64> = needs.library_apps.keys().copied().collect();
+                    match sqlx::query_scalar::<_, i64>(
+                        "SELECT app_id FROM library_seen_apps WHERE app_id = ANY($1)",
+                    )
+                    .bind(&apps)
+                    .fetch_all(pool)
+                    .await
+                    {
+                        Ok(seen) => {
+                            let seen: HashSet<i64> = seen.into_iter().collect();
+                            *guard = (Instant::now(), Arc::new(needs.with_seen(&seen)));
+                        }
+                        Err(e) => {
+                            // Keep the previous needs rather than treat every
+                            // game as hidden (an extra call for everyone).
+                            tracing::error!("Failed to load seen library apps: {e}");
+                            guard.0 = Instant::now();
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::error!("Failed to load role-link needs: {e}");
@@ -625,7 +680,7 @@ async fn refresh_user(
         Class::Background
     };
 
-    let owned: Option<OwnedGamesResult> = if needs.need_games {
+    let mut owned: Option<OwnedGamesResult> = if needs.need_games {
         Some(client.get_owned_games(&user.steam_id, class).await?)
     } else {
         None
@@ -670,6 +725,59 @@ async fn refresh_user(
     } else {
         HashSet::new()
     };
+
+    // Games Steam keeps out of libraries (playtests). A library that does
+    // list one marks it seen for good; for the rest, the member's entry
+    // comes from recently played, scoped to the guilds that use the game.
+    if let Some(o) = owned.as_mut().filter(|o| o.library_visible) {
+        let newly_seen: Vec<i64> = needs
+            .hidden_apps
+            .keys()
+            .filter(|app| o.games.iter().any(|g| g.appid == **app))
+            .copied()
+            .collect();
+        if !newly_seen.is_empty() {
+            sqlx::query(
+                "INSERT INTO library_seen_apps (app_id) SELECT unnest($1::bigint[]) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&newly_seen)
+            .execute(&state.pool)
+            .await?;
+        }
+        let hidden_here: HashSet<i64> = needs
+            .hidden_apps
+            .iter()
+            .filter(|(app, guilds)| {
+                !newly_seen.contains(*app) && guilds.iter().any(|g| user_guilds.contains(g))
+            })
+            .map(|(app, _)| *app)
+            .collect();
+        if !hidden_here.is_empty() {
+            let recent = match client
+                .get_recently_played_games(&user.steam_id, class)
+                .await
+            {
+                Ok(r) => Some(r),
+                Err(e @ AppError::QuotaExhausted { .. }) => return Err(e),
+                Err(e) => {
+                    // Keep the last known entries; a blip must not drop a role.
+                    tracing::warn!(
+                        steam_id = user.steam_id,
+                        "Recently played games failed: {e}"
+                    );
+                    None
+                }
+            };
+            let previous = previous_entries(&state.pool, &user.steam_id, &hidden_here).await?;
+            o.games = merge_hidden_apps(
+                std::mem::take(&mut o.games),
+                recent.as_deref(),
+                &previous,
+                &hidden_here,
+            );
+        }
+    }
 
     // Achievements for apps conditioned on in the user's guilds.
     for (app_id, guilds) in &needs.achievement_apps {
@@ -724,16 +832,17 @@ async fn refresh_user(
         {
             Ok(o) => {
                 sqlx::query(
-                    "INSERT INTO app_ownership_cache (steam_id, app_id, owns_app, permanent, owner_steam_id, fetched_at) \
-                     VALUES ($1, $2, $3, $4, $5, now()) \
+                    "INSERT INTO app_ownership_cache (steam_id, app_id, owns_app, permanent, owner_steam_id, site_license, fetched_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, now()) \
                      ON CONFLICT (steam_id, app_id) DO UPDATE SET \
-                     owns_app = $3, permanent = $4, owner_steam_id = $5, fetched_at = now()",
+                     owns_app = $3, permanent = $4, owner_steam_id = $5, site_license = $6, fetched_at = now()",
                 )
                 .bind(&user.steam_id)
                 .bind(app_id)
                 .bind(o.owns_app)
                 .bind(o.permanent)
                 .bind(&o.owner_steam_id)
+                .bind(o.site_license)
                 .execute(&state.pool)
                 .await?;
             }
@@ -902,6 +1011,83 @@ async fn backoff_users(pool: &sqlx::PgPool, steam_ids: &[String]) {
     }
 }
 
+// ── Games hidden from libraries ────────────────────────────────────────────
+
+/// A Steam App ID from a role link condition (positive integer).
+fn parse_library_app_id(raw: &str) -> Option<i64> {
+    raw.trim().parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+/// This user's stored entries for the given hidden apps.
+async fn previous_entries(
+    pool: &sqlx::PgPool,
+    steam_id: &str,
+    apps: &HashSet<i64>,
+) -> Result<Vec<OwnedGame>, AppError> {
+    let stored: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT owned_games FROM user_cache WHERE steam_id = $1")
+            .bind(steam_id)
+            .fetch_optional(pool)
+            .await?;
+    let games: Vec<OwnedGame> = stored
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(games
+        .into_iter()
+        .filter(|g| apps.contains(&g.appid))
+        .collect())
+}
+
+/// Add hidden apps' entries to a library answer.
+///
+/// - Played in the last two weeks: the recently-played entry (lifetime
+///   never goes below what was stored before).
+/// - Not played lately but known: the stored entry, with no two-week time —
+///   lifetime hours stay, so a playtime role doesn't drop when someone
+///   pauses for a fortnight.
+/// - Recently played couldn't be read (recent is None): stored entries
+///   unchanged.
+/// - Never seen: no entry.
+///
+/// An app the library itself lists is left alone.
+fn merge_hidden_apps(
+    mut games: Vec<OwnedGame>,
+    recent: Option<&[OwnedGame]>,
+    previous: &[OwnedGame],
+    hidden: &HashSet<i64>,
+) -> Vec<OwnedGame> {
+    let mut apps: Vec<i64> = hidden.iter().copied().collect();
+    apps.sort_unstable();
+    for app in apps {
+        if games.iter().any(|g| g.appid == app) {
+            continue;
+        }
+        let prev = previous.iter().find(|g| g.appid == app);
+        let entry = match recent {
+            Some(list) => match list.iter().find(|g| g.appid == app) {
+                Some(r) => {
+                    let mut e = r.clone();
+                    let before = prev.and_then(|p| p.playtime_forever).unwrap_or(0);
+                    e.playtime_forever = Some(e.playtime_forever.unwrap_or(0).max(before));
+                    if e.name.is_none() {
+                        e.name = prev.and_then(|p| p.name.clone());
+                    }
+                    Some(e)
+                }
+                None => prev.map(|p| OwnedGame {
+                    playtime_2weeks: None,
+                    ..p.clone()
+                }),
+            },
+            None => prev.cloned(),
+        };
+        if let Some(e) = entry {
+            games.push(e);
+        }
+    }
+    games
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +1132,105 @@ mod tests {
             compute_interval(MAX_REFRESH_SECS, true, 100, 1),
             MAX_REFRESH_SECS
         );
+    }
+
+    fn og(appid: i64, forever: Option<i64>, two_weeks: Option<i64>) -> OwnedGame {
+        OwnedGame {
+            appid,
+            name: Some(format!("app {appid}")),
+            playtime_forever: forever,
+            playtime_2weeks: two_weeks,
+        }
+    }
+
+    #[test]
+    fn hidden_apps_are_the_unseen_library_apps() {
+        let rows = vec![
+            (
+                "g1".to_string(),
+                vec![Condition {
+                    field: ConditionField::RecentPlaytime,
+                    operator: ConditionOperator::Gte,
+                    value: json!(4),
+                    value_end: None,
+                    app_id: Some("5060120".into()),
+                }],
+                None,
+            ),
+            (
+                "g2".to_string(),
+                vec![Condition {
+                    field: ConditionField::OwnsGame,
+                    operator: ConditionOperator::Eq,
+                    value: json!(true),
+                    value_end: None,
+                    app_id: Some("730".into()),
+                }],
+                None,
+            ),
+        ];
+        let seen: HashSet<i64> = [730].into_iter().collect();
+        let needs = RefreshNeeds::from_rows(&rows).with_seen(&seen);
+        assert_eq!(needs.library_apps.len(), 2);
+        assert_eq!(needs.hidden_apps.len(), 1);
+        assert!(needs.hidden_apps[&5060120].contains("g1"));
+        assert!(needs.needs_guild_scope());
+        // Everything seen: no hidden apps, no extra calls.
+        let all: HashSet<i64> = [730, 5060120].into_iter().collect();
+        assert!(RefreshNeeds::from_rows(&rows)
+            .with_seen(&all)
+            .hidden_apps
+            .is_empty());
+    }
+
+    #[test]
+    fn merge_takes_recent_entries_and_keeps_lifetime() {
+        let hidden: HashSet<i64> = [5060120, 999].into_iter().collect();
+        let library = vec![og(730, Some(600), None)];
+        // Played lately: the recent entry joins the library answer.
+        let recent = vec![
+            og(5060120, Some(175), Some(170)),
+            og(730, Some(600), Some(5)),
+        ];
+        let merged = merge_hidden_apps(library.clone(), Some(recent.as_slice()), &[], &hidden);
+        assert_eq!(merged.len(), 2);
+        let p = merged.iter().find(|g| g.appid == 5060120).unwrap();
+        assert_eq!(
+            (p.playtime_forever, p.playtime_2weeks),
+            (Some(175), Some(170))
+        );
+        // Lifetime never goes below the stored value.
+        let previous = vec![og(5060120, Some(300), Some(20))];
+        let merged =
+            merge_hidden_apps(library.clone(), Some(recent.as_slice()), &previous, &hidden);
+        let p = merged.iter().find(|g| g.appid == 5060120).unwrap();
+        assert_eq!(p.playtime_forever, Some(300));
+    }
+
+    #[test]
+    fn merge_keeps_known_hours_when_not_played_lately() {
+        let hidden: HashSet<i64> = [5060120].into_iter().collect();
+        let previous = vec![og(5060120, Some(175), Some(170))];
+        // Not in this fortnight's list: lifetime stays, two-week time clears.
+        let merged = merge_hidden_apps(vec![], Some(&[][..]), &previous, &hidden);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].playtime_forever, Some(175));
+        assert_eq!(merged[0].playtime_2weeks, None);
+        // Recently played unreadable: the stored entry is kept as it was.
+        let merged = merge_hidden_apps(vec![], None, &previous, &hidden);
+        assert_eq!(merged[0].playtime_2weeks, Some(170));
+        // Never seen anywhere: nothing is invented.
+        assert!(merge_hidden_apps(vec![], Some(&[][..]), &[], &hidden).is_empty());
+    }
+
+    #[test]
+    fn merge_leaves_library_listed_apps_alone() {
+        let hidden: HashSet<i64> = [5060120].into_iter().collect();
+        let library = vec![og(5060120, Some(50), None)];
+        let recent = vec![og(5060120, Some(999), Some(999))];
+        let merged = merge_hidden_apps(library, Some(recent.as_slice()), &[], &hidden);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].playtime_forever, Some(50));
     }
 
     #[test]

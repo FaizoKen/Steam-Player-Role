@@ -31,6 +31,100 @@ pub struct ConfigSyncEvent {
     pub role_id: String,
 }
 
+/// Linked members of a link's server whose cached data can't answer it yet:
+/// no ownership answer for an app the link checks with a publisher key
+/// (`$2`), or — for a game hidden from libraries (`$4`, playtests) — no
+/// entry yet and not read since the link last changed (`$3`). Queued 70 s
+/// out so the refresh worker's 60 s needs cache already knows the link's
+/// apps. Each member at most once per 10 minutes, never while their
+/// refreshes are backing off, and never pulled later than already due.
+///
+/// Binds: `$1` member Discord ids, `$2` ownership app ids (text),
+/// `$3` link updated_at, `$4` hidden app ids.
+pub const PULL_FOR_LINK_SQL: &str = r#"
+UPDATE user_cache uc SET next_fetch_at = now() + make_interval(secs => 70)
+  FROM linked_accounts la
+ WHERE la.steam_id = uc.steam_id AND la.discord_id = ANY($1)
+   AND uc.next_fetch_at > now() + make_interval(secs => 70)
+   AND uc.fetch_failures = 0
+   AND uc.fetched_at < now() - make_interval(mins => 10)
+   AND (
+        EXISTS (SELECT 1 FROM unnest($2::text[]) AS a(app)
+                 WHERE NOT EXISTS (SELECT 1 FROM app_ownership_cache o
+                                    WHERE o.steam_id = uc.steam_id AND o.app_id = a.app))
+     OR (uc.library_visible AND uc.fetched_at < $3
+         AND EXISTS (SELECT 1 FROM unnest($4::bigint[]) AS h(app)
+                      WHERE NOT jsonb_path_exists(uc.owned_games, '$[*] ? (@.appid == $a)',
+                                                  jsonb_build_object('a', h.app))))
+   )
+"#;
+
+/// Apps a link reads from libraries (owns the game, total or recent
+/// playtime), as Steam App IDs.
+fn link_library_apps(conditions: &[Condition]) -> Vec<i64> {
+    let mut apps: Vec<i64> = conditions
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.field,
+                ConditionField::OwnsGame
+                    | ConditionField::GamePlaytime
+                    | ConditionField::RecentPlaytime
+            )
+        })
+        .filter_map(|c| c.app_id.as_deref())
+        .filter_map(|a| a.trim().parse::<i64>().ok())
+        .filter(|a| *a > 0)
+        .collect();
+    apps.sort_unstable();
+    apps.dedup();
+    apps
+}
+
+/// See [`PULL_FOR_LINK_SQL`]. Returns how many members were queued.
+async fn pull_forward_for_link(
+    pool: &PgPool,
+    conditions: &[Condition],
+    has_publisher_key: bool,
+    changed_at: chrono::DateTime<chrono::Utc>,
+    member_ids: &[String],
+) -> Result<u64, AppError> {
+    let ownership_apps: Vec<String> = if has_publisher_key {
+        conditions
+            .iter()
+            .filter(|c| c.field == ConditionField::OwnsGame)
+            .filter_map(|c| c.app_id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let library_apps = link_library_apps(conditions);
+    let hidden: Vec<i64> = if library_apps.is_empty() {
+        Vec::new()
+    } else {
+        let seen: Vec<i64> =
+            sqlx::query_scalar("SELECT app_id FROM library_seen_apps WHERE app_id = ANY($1)")
+                .bind(&library_apps)
+                .fetch_all(pool)
+                .await?;
+        library_apps
+            .into_iter()
+            .filter(|a| !seen.contains(a))
+            .collect()
+    };
+    if ownership_apps.is_empty() && hidden.is_empty() {
+        return Ok(0);
+    }
+    let res = sqlx::query(PULL_FOR_LINK_SQL)
+        .bind(member_ids)
+        .bind(&ownership_apps)
+        .bind(changed_at)
+        .bind(&hidden)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 /// Sync roles for a single player across all guilds.
 pub async fn sync_for_player(discord_id: &str, state: &AppState) -> Result<(), AppError> {
     let pool = &state.pool;
@@ -164,8 +258,8 @@ pub async fn sync_for_player(discord_id: &str, state: &AppState) -> Result<(), A
 
     let mut app_ownership: HashMap<String, AppOwnershipRow> = HashMap::new();
     for app_id in &ownership_app_ids {
-        if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String)>(
-            "SELECT owns_app, permanent, owner_steam_id \
+        if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String, bool)>(
+            "SELECT owns_app, permanent, owner_steam_id, site_license \
              FROM app_ownership_cache WHERE steam_id = $1 AND app_id = $2",
         )
         .bind(&steam_id)
@@ -179,6 +273,7 @@ pub async fn sync_for_player(discord_id: &str, state: &AppState) -> Result<(), A
                     owns_app: row.0,
                     permanent: row.1,
                     owner_steam_id: row.2,
+                    site_license: row.3,
                 },
             );
         }
@@ -426,8 +521,16 @@ pub async fn sync_for_role_link(
     let pool = &state.pool;
     let rl_client = &state.rl_client;
 
-    let link = sqlx::query_as::<_, (String, sqlx::types::Json<Vec<Condition>>, Option<String>)>(
-        "SELECT api_token, conditions, publisher_key FROM role_links \
+    let link = sqlx::query_as::<
+        _,
+        (
+            String,
+            sqlx::types::Json<Vec<Condition>>,
+            Option<String>,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(
+        "SELECT api_token, conditions, publisher_key, updated_at FROM role_links \
          WHERE guild_id = $1 AND role_id = $2",
     )
     .bind(guild_id)
@@ -435,7 +538,7 @@ pub async fn sync_for_role_link(
     .fetch_optional(pool)
     .await?;
 
-    let Some((api_token, conditions, publisher_key)) = link else {
+    let Some((api_token, conditions, publisher_key, config_changed_at)) = link else {
         return Ok(());
     };
 
@@ -501,6 +604,33 @@ pub async fn sync_for_role_link(
             .await?;
         tx.commit().await?;
         return Ok(());
+    }
+
+    // Data only a refresh fetches (an ownership answer from the publisher
+    // key, a hidden game's playtime) would otherwise arrive at each member's
+    // own cadence, hours later: re-check those members now, so a save shows
+    // its result in minutes. Best effort; the sync below doesn't depend on it.
+    match pull_forward_for_link(
+        pool,
+        &conditions,
+        publisher_key.is_some(),
+        config_changed_at,
+        &member_ids,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            guild_id,
+            role_id,
+            members = n,
+            "Re-checking members for this link"
+        ),
+        Err(e) => tracing::warn!(
+            guild_id,
+            role_id,
+            "Could not queue re-checks for this link: {e}"
+        ),
     }
 
     // Check if any conditions need achievement data (can't be fully pushed to SQL)
@@ -621,8 +751,8 @@ pub async fn sync_for_role_link(
             let mut app_ownership: HashMap<String, AppOwnershipRow> = HashMap::new();
             if use_publisher_ownership {
                 for app_id in &needed_app_ids {
-                    if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String)>(
-                        "SELECT owns_app, permanent, owner_steam_id \
+                    if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String, bool)>(
+                        "SELECT owns_app, permanent, owner_steam_id, site_license \
                          FROM app_ownership_cache WHERE steam_id = $1 AND app_id = $2",
                     )
                     .bind(&steam_id)
@@ -636,6 +766,7 @@ pub async fn sync_for_role_link(
                                 owns_app: row.0,
                                 permanent: row.1,
                                 owner_steam_id: row.2,
+                                site_license: row.3,
                             },
                         );
                     }
@@ -895,8 +1026,8 @@ pub async fn preview_matching_count(
         let mut app_ownership: HashMap<String, AppOwnershipRow> = HashMap::new();
         if use_publisher_ownership {
             for app_id in &needed_app_ids {
-                if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String)>(
-                    "SELECT owns_app, permanent, owner_steam_id \
+                if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String, bool)>(
+                    "SELECT owns_app, permanent, owner_steam_id, site_license \
                      FROM app_ownership_cache WHERE steam_id = $1 AND app_id = $2",
                 )
                 .bind(&steam_id)
@@ -910,6 +1041,7 @@ pub async fn preview_matching_count(
                             owns_app: row.0,
                             permanent: row.1,
                             owner_steam_id: row.2,
+                            site_license: row.3,
                         },
                     );
                 }
