@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Steam Player Roles - Player List</title>
+    <link rel="icon" href="__BASE_URL__/favicon.ico" type="image/x-icon">
+    <meta name="description" content="View verified Steam players in this Discord server.">
+    <meta name="theme-color" content="#1b2838">
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: system-ui, -apple-system, sans-serif; max-width: 1060px; margin: 0 auto; padding: 32px 20px; background: #1b2838; color: #c7d5e0; min-height: 100vh; }
+        .header { margin-bottom: 20px; }
+        .header-top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; justify-content: space-between; }
+        .header-title { display: flex; align-items: center; gap: 10px; }
+        .header-top h1 { color: #66c0f4; font-size: 24px; }
+        .powered { font-size: 11px; color: #7a8a99; background: #2a475e; padding: 2px 8px; border-radius: 4px; }
+        .powered a { color: #66c0f4; text-decoration: none; }
+        .guild-name { color: #c7d5e0; font-size: 18px; font-weight: 600; }
+        .guild-label { color: #7a8a99; font-size: 13px; margin-top: 2px; }
+
+        .card { background: #2a475e; padding: 22px; border-radius: 10px; border: 1px solid #3a6186; }
+        .msg { padding: 10px 14px; border-radius: 6px; margin: 12px 0; font-size: 13px; line-height: 1.5; }
+        .msg-error { background: #1c0a0a; color: #fca5a5; border: 1px solid #7f1d1d; }
+        .hidden { display: none !important; }
+
+        .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+        .tab { padding: 7px 14px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #8f9bab; cursor: pointer; font-family: inherit; font-size: 13px; font-weight: 500; transition: all .15s; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .tab:hover { color: #c7d5e0; border-color: #66c0f4; }
+        .tab.active { background: #66c0f4; color: #10202f; border-color: #66c0f4; }
+        .tab .live { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #a4d007; margin-left: 7px; vertical-align: middle; }
+
+        .event-bar { background: #223c52; border: 1px solid #3a6186; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+        .event-bar.running { border-color: #5c7e10; background: #1f3a2a; }
+        .event-bar .ev-title { font-weight: 600; color: #c7d5e0; font-size: 14px; display: flex; align-items: center; gap: 8px; }
+        .event-bar .ev-sub { color: #8f9bab; font-size: 12.5px; margin-top: 3px; line-height: 1.5; }
+        .event-bar .ev-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+        .chip { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; text-transform: uppercase; letter-spacing: .4px; }
+        .chip-live { background: #a4d007; color: #1b2838; }
+        .chip-done { background: #3a6186; color: #c7d5e0; }
+        .start-form { width: 100%; border-top: 1px solid #3a6186; padding-top: 12px; margin-top: 2px; }
+        .start-form p { font-size: 13px; color: #c7d5e0; margin-bottom: 10px; line-height: 1.5; }
+        .start-form .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+        .start-form label { font-size: 12.5px; color: #8f9bab; display: flex; align-items: center; gap: 8px; }
+        .start-form input { padding: 7px 10px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; font-family: inherit; font-size: 13px; color-scheme: dark; }
+        .start-form .hint { font-size: 12px; color: #7a8a99; margin-top: 8px; line-height: 1.5; }
+
+        .btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; cursor: pointer; font-family: inherit; font-size: 13px; text-decoration: none; transition: all .15s; white-space: nowrap; }
+        .btn:hover:not(:disabled) { background: #2a475e; border-color: #66c0f4; }
+        .btn:disabled { opacity: .5; cursor: not-allowed; }
+        .btn-primary { background: #66c0f4; border-color: #66c0f4; color: #10202f; font-weight: 600; }
+        .btn-primary:hover:not(:disabled) { background: #8fd0f7; border-color: #8fd0f7; }
+        .btn-danger:hover:not(:disabled) { border-color: #ef4444; color: #fca5a5; background: #2a1a1a; }
+
+        .toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+        .toolbar-left { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; flex: 1; }
+        .toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .search-wrap { position: relative; width: 300px; max-width: 100%; }
+        .search-wrap svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: #7a8a99; pointer-events: none; }
+        .search-wrap input { width: 100%; padding: 8px 12px 8px 34px; font-size: 13px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; font-family: inherit; transition: border-color .15s; }
+        .search-wrap input:focus { outline: none; border-color: #66c0f4; }
+        .search-hint { color: #7a8a99; font-size: 11px; margin-top: 4px; }
+        .ranking { padding: 8px 10px; font-size: 13px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; font-family: inherit; color-scheme: dark; max-width: 280px; }
+        .badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 500; background: #1b2838; color: #8f9bab; border: 1px solid #3a6186; white-space: nowrap; }
+
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th, td { padding: 9px 12px; text-align: left; white-space: nowrap; }
+        th { color: #7a8a99; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid #3a6186; user-select: none; }
+        th[data-key] { cursor: pointer; transition: color .15s; }
+        th[data-key]:hover { color: #c7d5e0; }
+        th.sorted-asc::after { content: ' \25B2'; font-size: 9px; }
+        th.sorted-desc::after { content: ' \25BC'; font-size: 9px; }
+        td { border-bottom: 1px solid #1b2838; }
+        tr:hover td { background: #1b283880; }
+        .col-name { color: #c7d5e0; font-weight: 500; }
+        .col-name a { color: #c7d5e0; text-decoration: none; }
+        .col-name a:hover { color: #66c0f4; text-decoration: underline; }
+        .col-steamid { font-family: 'Courier New', monospace; }
+        .col-steamid a { color: #66c0f4; text-decoration: none; }
+        .col-steamid a:hover { text-decoration: underline; }
+        .col-num { color: #66c0f4; text-align: right; font-variant-numeric: tabular-nums; }
+        th.col-num { text-align: right; }
+        .col-strong { color: #e6f2fa; font-weight: 600; }
+        .col-date { color: #7a8a99; font-size: 12px; }
+        .col-discord { color: #8f9bab; }
+        .col-rank { width: 44px; color: #7a8a99; font-variant-numeric: tabular-nums; }
+        .medal { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 50%; font-size: 12px; font-weight: 700; color: #1b2838; }
+        .m1 { background: #f5c542; } .m2 { background: #c9d3dc; } .m3 { background: #d08a4f; }
+        @media (max-width: 560px) { .col-discord { display: none; } th, td { padding: 9px 8px; } }
+        .pill { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #1b2838; border: 1px solid #3a6186; color: #8f9bab; cursor: help; }
+
+        .board-note { color: #7a8a99; font-size: 12px; margin-top: 14px; line-height: 1.6; }
+
+        .empty-state { text-align: center; padding: 40px 20px; color: #7a8a99; }
+        .empty-state p { font-size: 14px; margin-bottom: 4px; }
+        .empty-state .hint { font-size: 12px; }
+
+        .pagination { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 16px; font-size: 13px; }
+        .pagination button { padding: 6px 14px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; cursor: pointer; font-family: inherit; font-size: 13px; transition: all .15s; }
+        .pagination button:hover:not(:disabled) { background: #2a475e; border-color: #66c0f4; }
+        .pagination button:disabled { opacity: 0.3; cursor: not-allowed; }
+        .pagination .page-info { color: #7a8a99; }
+
+        .logout-btn { padding: 6px 14px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; cursor: pointer; font-family: inherit; font-size: 12px; transition: all .15s; }
+        .logout-btn:hover { background: #2a475e; border-color: #ef4444; color: #fca5a5; }
+
+        .login-btn { display: inline-block; padding: 10px 22px; border-radius: 6px; background: #5865f2; color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; font-family: inherit; transition: background .15s; }
+        .login-btn:hover { background: #4752c4; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div class="header-top">
+            <div class="header-title">
+                <h1>Steam Player Roles</h1>
+                <span class="powered">Powered by <a href="https://rolelogic.faizo.net" target="_blank" rel="noopener">RoleLogic</a></span>
+            </div>
+            <form id="logout-form" class="logout-form" method="POST" action="/auth/logout">
+                <button type="submit" class="logout-btn">Logout</button>
+            </form>
+        </div>
+        <p class="guild-name" id="guild-name">Verified Players</p>
+        <p class="guild-label" id="guild-label">Loading guild info...</p>
+    </div>
+
+    <div id="loading" class="card"><p style="color:#7a8a99;">Loading player data...</p></div>
+    <div id="error-msg" class="hidden"></div>
+
+    <div id="login-prompt" class="card hidden" style="text-align:center;">
+        <p style="color:#c7d5e0; font-size:15px; margin-bottom:6px;">You are not signed in.</p>
+        <p style="color:#7a8a99; font-size:13px; margin-bottom:18px;">Sign in with Discord to view this server's verified Steam players.</p>
+        <a id="login-link" class="login-btn" href="#">Login with Discord</a>
+    </div>
+
+    <div id="content" class="hidden">
+        <div class="tabs hidden" id="tabs" role="tablist"></div>
+        <div class="event-bar hidden" id="event-bar"></div>
+        <div id="action-error" class="hidden"></div>
+        <div class="card">
+            <div class="toolbar">
+                <div class="toolbar-left">
+                    <div>
+                        <div class="search-wrap">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                            <input type="text" id="search" placeholder="Search players..." />
+                        </div>
+                        <p class="search-hint" id="search-hint">Search by Steam name, Steam ID, or Discord ID</p>
+                    </div>
+                    <select id="ranking" class="ranking hidden" aria-label="Ranking"></select>
+                </div>
+                <div class="toolbar-right">
+                    <a id="csv" class="btn hidden" href="#" download>Download CSV</a>
+                    <span class="badge" id="player-count"></span>
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr id="thead-row"></tr></thead>
+                    <tbody id="tbody"></tbody>
+                </table>
+            </div>
+            <div id="empty-state" class="empty-state hidden">
+                <p id="empty-title">No players found</p>
+                <p class="hint" id="empty-hint">Try a different search term</p>
+            </div>
+            <div class="pagination" id="pagination">
+                <button id="btn-prev">Prev</button>
+                <span class="page-info" id="page-info"></span>
+                <button id="btn-next">Next</button>
+            </div>
+            <p class="board-note hidden" id="board-note"></p>
+        </div>
+    </div>
+
+    <script>
+    const BASE = '__BASE_URL__';
+    const parts = window.location.pathname.split('/').filter(Boolean);
+    const guildId = parts[parts.indexOf('players') + 1] || '';
+    const PER_PAGE = 20;
+    const DATA_URL = BASE + '/players/' + encodeURIComponent(guildId);
+
+    (function setupAuthLinks() {
+        const returnTo = window.location.pathname + window.location.search;
+        const form = document.getElementById('logout-form');
+        if (form) form.action = '/auth/logout?return_to=' + encodeURIComponent(returnTo);
+        const loginLink = document.getElementById('login-link');
+        if (loginLink) loginLink.href = '/auth/login?return_to=' + encodeURIComponent(returnTo);
+    })();
+
+    // view: 'players' (the classic list) | 'game' (rank one game) | 'event'
+    const state = { view: 'players', app: null, event: null, page: 1, sort: null, order: 'desc', search: '', total: 0 };
+    let meta = null;          // { games, events, is_manager, max_event_days }
+    let current = null;       // last data response
+    let showStartForm = false;
+    let debounceTimer = null;
+
+    const COLS = {
+        players: [
+            { k: 'steam_name', t: 'Steam Name' },
+            { k: 'steam_id', t: 'Steam ID' },
+            { k: 'steam_level', t: 'Level', num: 1 },
+            { k: 'total_games_owned', t: 'Games', num: 1 },
+            { k: 'country_code', t: 'Country' },
+            { k: 'fetched_at', t: 'Last Updated' },
+        ],
+        game: [
+            { t: '#' },
+            { k: 'steam_name', t: 'Steam Name' },
+            { t: 'Discord', c: 'col-discord' },
+            { k: 'total', t: 'All-time hours', num: 1 },
+            { k: 'recent', t: 'Last 2 weeks', num: 1 },
+            { k: 'fetched_at', t: 'Last Updated' },
+        ],
+        eventRunning: [
+            { t: '#' },
+            { k: 'steam_name', t: 'Steam Name' },
+            { t: 'Discord', c: 'col-discord' },
+            { k: 'event', t: 'Event hours', num: 1 },
+            { k: 'total', t: 'All-time hours', num: 1 },
+            { k: 'fetched_at', t: 'Last Updated' },
+        ],
+        eventEnded: [
+            { t: '#' },
+            { k: 'steam_name', t: 'Steam Name' },
+            { t: 'Discord', c: 'col-discord' },
+            { k: 'event', t: 'Event hours', num: 1 },
+            { t: 'Counted between' },
+        ],
+    };
+    const DEFAULT_SORT = { players: 'steam_level', game: 'total', event: 'event' };
+    const ASC_FIRST = ['steam_name', 'steam_id', 'country_code'];
+
+    function esc(s) {
+        const d = document.createElement('div');
+        d.textContent = s == null ? '' : String(s);
+        return d.innerHTML;
+    }
+    function timeAgo(iso) {
+        if (!iso) return '-';
+        const diff = Date.now() - new Date(iso).getTime();
+        const mins = Math.floor(diff / 60000);
+        if (mins < 1) return 'just now';
+        if (mins < 60) return mins + 'm ago';
+        const hrs = Math.floor(mins / 60);
+        if (hrs < 24) return hrs + 'h ago';
+        return Math.floor(hrs / 24) + 'd ago';
+    }
+    function fmtDate(iso) {
+        if (!iso) return '-';
+        return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+    function relFuture(iso) {
+        const mins = Math.round((new Date(iso).getTime() - Date.now()) / 60000);
+        if (mins <= 0) return 'any moment now';
+        if (mins < 60) return 'in ' + mins + ' min';
+        const hrs = Math.round(mins / 60);
+        if (hrs < 48) return 'in ' + hrs + ' h';
+        return 'in ' + Math.round(hrs / 24) + ' days';
+    }
+    function hrs(m) { return m == null ? null : (m / 60).toFixed(1); }
+
+    function gameName(appId) {
+        const g = meta && meta.games.find(x => x.app_id === appId);
+        if (g && g.name) return g.name;
+        const e = meta && meta.events.find(x => x.app_id === appId && x.app_name);
+        return e ? e.app_name : 'App ' + appId;
+    }
+    function runningEvent() { return meta ? meta.events.find(e => e.running) : null; }
+    function eventById(id) { return meta ? meta.events.find(e => e.id === id) : null; }
+    function boardApp() {
+        if (state.view === 'game') return state.app;
+        if (state.view === 'event') { const e = eventById(state.event); return e ? e.app_id : null; }
+        return null;
+    }
+    function colsFor() {
+        if (state.view === 'players') return COLS.players;
+        if (state.view === 'game') return COLS.game;
+        const e = eventById(state.event);
+        return e && !e.running ? COLS.eventEnded : COLS.eventRunning;
+    }
+
+    // ── URL (shareable: ?game=<app id> or ?event=<id>) ───────────────────
+    function readUrl() {
+        const q = new URLSearchParams(window.location.search);
+        if (q.get('event')) { state.view = 'event'; state.event = Number(q.get('event')); }
+        else if (q.get('game')) { state.view = 'game'; state.app = Number(q.get('game')); }
+        return q.has('event') || q.has('game');
+    }
+    function writeUrl() {
+        const q = new URLSearchParams();
+        if (state.view === 'event') q.set('event', state.event);
+        else if (state.view === 'game') q.set('game', state.app);
+        const qs = q.toString();
+        history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : ''));
+    }
+
+    function setView(view, opts) {
+        opts = opts || {};
+        state.view = view;
+        if (view === 'game') state.app = opts.app;
+        if (view === 'event') state.event = opts.event;
+        state.sort = opts.sort || null;
+        state.order = 'desc';
+        state.page = 1;
+        showStartForm = false;
+        writeUrl();
+        load();
+    }
+
+    // ── Rendering ────────────────────────────────────────────────────────
+    function renderTabs() {
+        const tabs = document.getElementById('tabs');
+        if (!meta || meta.games.length === 0) { tabs.classList.add('hidden'); return; }
+        const run = runningEvent();
+        const app = boardApp();
+        let html = '<button class="tab' + (state.view === 'players' ? ' active' : '') + '" data-tab="players">Players</button>';
+        meta.games.forEach(g => {
+            const active = state.view !== 'players' && app === g.app_id;
+            const live = run && run.app_id === g.app_id ? '<span class="live" title="Event running"></span>' : '';
+            html += '<button class="tab' + (active ? ' active' : '') + '" data-app="' + g.app_id + '" title="' + esc(gameName(g.app_id)) + '">' + esc(gameName(g.app_id)) + live + '</button>';
+        });
+        tabs.innerHTML = html;
+        tabs.classList.remove('hidden');
+        tabs.querySelectorAll('[data-tab="players"]').forEach(b => b.onclick = () => setView('players'));
+        tabs.querySelectorAll('[data-app]').forEach(b => b.onclick = () => {
+            const appId = Number(b.dataset.app);
+            const r = runningEvent();
+            if (r && r.app_id === appId) setView('event', { event: r.id });
+            else setView('game', { app: appId });
+        });
+    }
+
+    function renderRanking() {
+        const sel = document.getElementById('ranking');
+        const app = boardApp();
+        if (state.view === 'players' || app == null) { sel.classList.add('hidden'); return; }
+        let html = '<option value="total">All-time hours</option><option value="recent">Last 2 weeks</option>';
+        meta.events.filter(e => e.app_id === app).forEach(e => {
+            const label = e.running
+                ? 'Event since ' + fmtDate(e.started_at) + ' (running)'
+                : 'Event ' + fmtDate(e.started_at) + ' – ' + fmtDate(e.ended_at);
+            html += '<option value="ev:' + e.id + '">' + esc(label) + '</option>';
+        });
+        sel.innerHTML = html;
+        sel.value = state.view === 'event' ? 'ev:' + state.event : (state.sort === 'recent' ? 'recent' : 'total');
+        sel.classList.remove('hidden');
+        sel.onchange = () => {
+            const v = sel.value;
+            if (v.startsWith('ev:')) setView('event', { event: Number(v.slice(3)) });
+            else setView('game', { app: app, sort: v });
+        };
+    }
+
+    function renderEventBar() {
+        const bar = document.getElementById('event-bar');
+        bar.className = 'event-bar hidden';
+        if (!meta || state.view === 'players') return;
+        const app = boardApp();
+        const run = runningEvent();
+        const mgr = meta.is_manager;
+        let html = '';
+
+        if (state.view === 'event') {
+            const e = eventById(state.event);
+            if (!e) return;
+            if (e.running) {
+                bar.classList.add('running');
+                const ends = e.ends_at
+                    ? 'Ends ' + fmtDate(e.ends_at) + ' (' + relFuture(e.ends_at) + ').'
+                    : 'No end date: a manager ends it (it stops by itself after ' + meta.max_event_days + ' days).';
+                html = '<div><div class="ev-title"><span class="chip chip-live">Live</span>Playtime event · ' + esc(gameName(e.app_id)) + '</div>' +
+                    '<div class="ev-sub">Ranks hours played since ' + esc(fmtDate(e.started_at)) + '. ' + esc(ends) + '</div></div>';
+                if (mgr) html += '<div class="ev-actions"><button class="btn btn-primary" id="ev-end">End event now</button><button class="btn btn-danger" id="ev-del">Delete</button></div>';
+            } else {
+                html = '<div><div class="ev-title"><span class="chip chip-done">Ended</span>Event results · ' + esc(gameName(e.app_id)) + '</div>' +
+                    '<div class="ev-sub">' + esc(fmtDate(e.started_at)) + ' – ' + esc(fmtDate(e.ended_at)) + '. Final standings: these hours no longer change.</div></div>';
+                if (mgr) html += '<div class="ev-actions"><button class="btn btn-danger" id="ev-del">Delete</button></div>';
+            }
+        } else if (run && run.app_id === app) {
+            bar.classList.add('running');
+            html = '<div><div class="ev-title"><span class="chip chip-live">Live</span>An event is running on this game</div>' +
+                '<div class="ev-sub">Started ' + esc(fmtDate(run.started_at)) + '.</div></div>' +
+                '<div class="ev-actions"><button class="btn btn-primary" id="ev-view">View standings</button></div>';
+        } else if (run) {
+            html = '<div><div class="ev-title">An event is running on ' + esc(gameName(run.app_id)) + '</div>' +
+                '<div class="ev-sub">' + (mgr ? 'End it before starting one on this game.' : 'Started ' + esc(fmtDate(run.started_at)) + '.') + '</div></div>' +
+                '<div class="ev-actions"><button class="btn" id="ev-view">View standings</button></div>';
+        } else if (mgr) {
+            html = '<div><div class="ev-title">Run a playtime event</div>' +
+                '<div class="ev-sub">Rank members by the hours they play on ' + esc(gameName(app)) + ' from the moment you start.</div></div>' +
+                (showStartForm ? '' : '<div class="ev-actions"><button class="btn btn-primary" id="ev-open">Start an event</button></div>');
+            if (showStartForm) {
+                const min = new Date(Date.now() + 15 * 60000);
+                const minLocal = new Date(min.getTime() - min.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+                html += '<div class="start-form">' +
+                    '<p>Hours each member plays on <b>' + esc(gameName(app)) + '</b> from now on will be ranked here. Members who link Steam or join the server later count from their first Steam check after they do.</p>' +
+                    '<div class="row"><label>Ends <input type="datetime-local" id="ends-at" min="' + minLocal + '"></label>' +
+                    '<button class="btn btn-primary" id="ev-start">Start event</button><button class="btn" id="ev-cancel">Cancel</button></div>' +
+                    '<p class="hint">The end time is optional: leave it empty to end the event yourself (it stops by itself after ' + meta.max_event_days + ' days). When it ends, the standings freeze.</p>' +
+                    '</div>';
+            }
+        } else {
+            return;
+        }
+
+        bar.innerHTML = html;
+        bar.classList.remove('hidden');
+        const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+        on('ev-view', () => setView('event', { event: run.id }));
+        on('ev-open', () => { showStartForm = true; renderEventBar(); const i = document.getElementById('ends-at'); if (i) i.focus(); });
+        on('ev-cancel', () => { showStartForm = false; renderEventBar(); });
+        on('ev-start', () => startEvent(app));
+        on('ev-end', () => endEvent(state.event));
+        on('ev-del', () => deleteEvent(state.event));
+    }
+
+    function renderHead() {
+        const cols = colsFor();
+        const sortKey = state.sort || DEFAULT_SORT[state.view];
+        document.getElementById('thead-row').innerHTML = cols.map(c => {
+            const cls = [c.num ? 'col-num' : '', c.c || '', c.k && c.k === sortKey ? 'sorted-' + state.order : ''].filter(Boolean).join(' ');
+            return '<th' + (c.k ? ' data-key="' + c.k + '"' : '') + (cls ? ' class="' + cls + '"' : '') + '>' + esc(c.t) + '</th>';
+        }).join('');
+        document.querySelectorAll('th[data-key]').forEach(th => {
+            th.onclick = () => {
+                const key = th.dataset.key;
+                const cur = state.sort || DEFAULT_SORT[state.view];
+                if (cur === key) state.order = state.order === 'asc' ? 'desc' : 'asc';
+                else { state.sort = key; state.order = ASC_FIRST.includes(key) ? 'asc' : 'desc'; }
+                state.page = 1;
+                load();
+            };
+        });
+    }
+
+    function rankCell(r) {
+        if (r == null) return '<td class="col-rank">–</td>';
+        if (r <= 3) return '<td class="col-rank"><span class="medal m' + r + '">' + r + '</span></td>';
+        return '<td class="col-rank">' + r + '</td>';
+    }
+    const STATUS_TIP = {
+        private: 'This member’s Steam “Game details” are private, so their hours can’t be read.',
+        waiting: 'Counts from their first Steam check after the event started (or after they joined).',
+    };
+    function statusPill(status) {
+        const label = status === 'private' ? 'Private' : 'Not counted yet';
+        return '<span class="pill" title="' + esc(STATUS_TIP[status] || '') + '">' + label + '</span>';
+    }
+    function hoursCell(m, status, strong) {
+        if (status === 'private' || status === 'waiting') {
+            return m == null ? '<td class="col-num">' + statusPill(status) + '</td>' : '<td class="col-num">' + hrs(m) + '</td>';
+        }
+        const v = hrs(m);
+        return '<td class="col-num' + (strong ? ' col-strong' : '') + '">' + (v == null ? '–' : v) + '</td>';
+    }
+    function nameCell(p) {
+        return '<td class="col-name"><a href="https://steamcommunity.com/profiles/' + encodeURIComponent(p.steam_id) + '" target="_blank" rel="noopener">' + esc(p.steam_name || p.steam_id) + '</a></td>';
+    }
+    function discordCell(p) {
+        return '<td class="col-discord">' + (p.discord_name ? '@' + esc(p.discord_name) : '–') + '</td>';
+    }
+
+    function renderRows(data) {
+        const tbody = document.getElementById('tbody');
+        const rows = data.view === 'players' ? data.players : data.rows;
+        const e = state.view === 'event' ? eventById(state.event) : null;
+        tbody.innerHTML = '';
+        rows.forEach(p => {
+            const tr = document.createElement('tr');
+            if (data.view === 'players') {
+                tr.innerHTML =
+                    '<td class="col-name">' + esc(p.steam_name || '-') + '</td>' +
+                    '<td class="col-steamid"><a href="https://steamcommunity.com/profiles/' + encodeURIComponent(p.steam_id) + '" target="_blank" rel="noopener">' + esc(p.steam_id) + '</a></td>' +
+                    '<td class="col-num">' + (p.steam_level || 0) + '</td>' +
+                    '<td class="col-num">' + (p.total_games_owned || 0) + '</td>' +
+                    '<td>' + esc(p.country_code || '-') + '</td>' +
+                    '<td class="col-date">' + timeAgo(p.fetched_at) + '</td>';
+            } else if (data.view === 'game') {
+                tr.innerHTML = rankCell(p.rank) + nameCell(p) + discordCell(p) +
+                    hoursCell(p.total_minutes, p.status, state.sort !== 'recent') +
+                    hoursCell(p.recent_minutes, p.status === 'private' ? 'none' : p.status, state.sort === 'recent') +
+                    '<td class="col-date">' + timeAgo(p.fetched_at) + '</td>';
+            } else if (e && !e.running) {
+                const range = p.start_at ? fmtDate(p.start_at) + ' – ' + fmtDate(p.end_at) : '–';
+                tr.innerHTML = rankCell(p.rank) + nameCell(p) + discordCell(p) +
+                    hoursCell(p.event_minutes, p.status, true) +
+                    '<td class="col-date">' + esc(range) + '</td>';
+            } else {
+                tr.innerHTML = rankCell(p.rank) + nameCell(p) + discordCell(p) +
+                    hoursCell(p.event_minutes, p.status, true) +
+                    hoursCell(p.total_minutes, 'none', false) +
+                    '<td class="col-date">' + timeAgo(p.fetched_at) + '</td>';
+            }
+            tbody.appendChild(tr);
+        });
+
+        const empty = document.getElementById('empty-state');
+        if (rows.length === 0) {
+            empty.classList.remove('hidden');
+            let title = 'No players found', hint = 'No verified players in this server yet';
+            if (state.search) hint = 'No results for "' + state.search + '"';
+            else if (data.view === 'game') { title = 'Nobody here owns this game yet'; hint = 'Members appear once they link Steam and own it.'; }
+            else if (data.view === 'event') { title = 'No participants'; hint = 'Members appear once they link Steam.'; }
+            document.getElementById('empty-title').textContent = title;
+            document.getElementById('empty-hint').textContent = hint;
+        } else {
+            empty.classList.add('hidden');
+        }
+    }
+
+    function renderNote() {
+        const note = document.getElementById('board-note');
+        const e = state.view === 'event' ? eventById(state.event) : null;
+        let text = '';
+        if (state.view === 'game') {
+            text = 'Hours come from each member’s Steam library and update whenever their account is re-checked (see Last Updated). Members whose Steam “Game details” are private can’t be counted.';
+        } else if (e && e.running) {
+            text = 'Event hours are each member’s hours on this game now, minus their hours when the event started. They update whenever a member’s Steam account is re-checked (see Last Updated). Members who link Steam or join later count from their first check after that.';
+        } else if (e) {
+            text = 'Event hours are counted between two Steam readings per member: the one in place when the event started (or when they joined) and the latest one when it ended.';
+        }
+        note.textContent = text;
+        note.classList.toggle('hidden', !text);
+    }
+
+    function renderCsv() {
+        const a = document.getElementById('csv');
+        if (!meta || !meta.is_manager || state.view === 'players') { a.classList.add('hidden'); return; }
+        const q = state.view === 'event' ? 'event_id=' + state.event : 'app_id=' + state.app;
+        a.href = DATA_URL + '/export.csv?' + q;
+        a.classList.remove('hidden');
+    }
+
+    function updatePagination() {
+        const totalPages = Math.max(1, Math.ceil(state.total / PER_PAGE));
+        document.getElementById('player-count').textContent = state.total + ' player' + (state.total !== 1 ? 's' : '');
+        document.getElementById('page-info').textContent = 'Page ' + state.page + ' of ' + totalPages;
+        document.getElementById('btn-prev').disabled = state.page <= 1;
+        document.getElementById('btn-next').disabled = state.page >= totalPages;
+        document.getElementById('pagination').classList.toggle('hidden', state.total <= PER_PAGE);
+    }
+
+    // ── Data ─────────────────────────────────────────────────────────────
+    async function fetchData(withMeta) {
+        const params = new URLSearchParams({ page: state.page, per_page: PER_PAGE, order: state.order });
+        params.set('sort', state.sort || DEFAULT_SORT[state.view]);
+        if (state.search) params.set('search', state.search);
+        if (state.view === 'game') params.set('app_id', state.app);
+        if (state.view === 'event') params.set('event_id', state.event);
+        if (withMeta) params.set('meta', '1');
+        const res = await fetch(DATA_URL + '/data?' + params, { credentials: 'same-origin' });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401) {
+            const err = new Error(data.error || 'You are not signed in.');
+            err.authRequired = true;
+            throw err;
+        }
+        if (!res.ok) {
+            const err = new Error(data.error || 'Failed to load player data');
+            err.status = res.status;
+            throw err;
+        }
+        return data;
+    }
+
+    async function load(withMeta) {
+        try {
+            let data;
+            try {
+                data = await fetchData(withMeta || !meta);
+            } catch (e) {
+                // A shared link to a game or event this server no longer has:
+                // fall back to the player list instead of a dead end.
+                if (e.status === 404 && state.view !== 'players') {
+                    state.view = 'players'; state.sort = null; state.page = 1; writeUrl();
+                    data = await fetchData(true);
+                } else throw e;
+            }
+            if (data.meta) meta = data.meta;
+            current = data;
+            state.total = data.total;
+            if (data.guild_name) {
+                document.getElementById('guild-name').textContent = data.guild_name;
+                document.getElementById('guild-label').textContent = 'Verified Steam players';
+                document.title = data.guild_name + ' - Steam Player Roles';
+            } else {
+                document.getElementById('guild-name').textContent = 'Verified Players';
+                document.getElementById('guild-label').textContent = 'Steam player list';
+            }
+            document.getElementById('search-hint').textContent = state.view === 'players'
+                ? 'Search by Steam name, Steam ID, or Discord ID'
+                : 'Search by Steam name, Discord name or ID';
+            renderTabs();
+            renderEventBar();
+            renderRanking();
+            renderHead();
+            renderRows(data);
+            renderNote();
+            renderCsv();
+            updatePagination();
+            document.getElementById('loading').classList.add('hidden');
+            document.getElementById('content').classList.remove('hidden');
+            document.getElementById('error-msg').classList.add('hidden');
+        } catch (e) {
+            document.getElementById('loading').classList.add('hidden');
+            if (e && e.authRequired) {
+                document.getElementById('login-prompt').classList.remove('hidden');
+                document.getElementById('error-msg').classList.add('hidden');
+                document.getElementById('content').classList.add('hidden');
+                const form = document.getElementById('logout-form');
+                if (form) form.classList.add('hidden');
+                document.getElementById('guild-name').textContent = 'Verified Players';
+                document.getElementById('guild-label').textContent = 'Sign in to view this server\'s player list';
+            } else {
+                document.getElementById('guild-name').textContent = 'Verified Players';
+                document.getElementById('guild-label').textContent = '';
+                const el = document.getElementById('error-msg');
+                el.className = 'msg msg-error';
+                el.textContent = e.message;
+                el.classList.remove('hidden');
+            }
+        }
+    }
+
+    // ── Manager actions ──────────────────────────────────────────────────
+    function showActionError(msg) {
+        const el = document.getElementById('action-error');
+        el.className = msg ? 'msg msg-error' : 'hidden';
+        el.textContent = msg || '';
+    }
+    async function send(method, path, body) {
+        const res = await fetch(DATA_URL + path, {
+            method: method,
+            credentials: 'same-origin',
+            headers: body ? { 'Content-Type': 'application/json' } : {},
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+        return data;
+    }
+    function busy(id, on) { const b = document.getElementById(id); if (b) b.disabled = on; }
+
+    async function startEvent(appId) {
+        const input = document.getElementById('ends-at');
+        let endsAt = null;
+        if (input && input.value) {
+            const d = new Date(input.value);
+            if (isNaN(d.getTime())) { showActionError('That end time isn’t a valid date.'); return; }
+            endsAt = d.toISOString();
+        }
+        showActionError('');
+        busy('ev-start', true);
+        try {
+            const r = await send('POST', '/events', { app_id: appId, ends_at: endsAt });
+            meta = null;
+            state.view = 'event'; state.event = r.event_id; state.sort = null; state.page = 1;
+            showStartForm = false;
+            writeUrl();
+            await load(true);
+        } catch (e) {
+            showActionError(e.message);
+            busy('ev-start', false);
+        }
+    }
+    async function endEvent(id) {
+        if (!confirm('End this event now? The standings freeze at each member’s latest Steam reading.')) return;
+        showActionError('');
+        busy('ev-end', true);
+        try {
+            await send('POST', '/events/' + id + '/end');
+            await load(true);
+        } catch (e) {
+            showActionError(e.message);
+            busy('ev-end', false);
+        }
+    }
+    async function deleteEvent(id) {
+        if (!confirm('Delete this event and its standings? This can’t be undone.')) return;
+        showActionError('');
+        busy('ev-del', true);
+        try {
+            const e = eventById(id);
+            await send('DELETE', '/events/' + id);
+            if (e) { state.view = 'game'; state.app = e.app_id; } else { state.view = 'players'; }
+            state.sort = null; state.page = 1;
+            writeUrl();
+            await load(true);
+        } catch (e) {
+            showActionError(e.message);
+            busy('ev-del', false);
+        }
+    }
+
+    // ── Wiring ───────────────────────────────────────────────────────────
+    function goPage(p) {
+        const totalPages = Math.max(1, Math.ceil(state.total / PER_PAGE));
+        state.page = Math.max(1, Math.min(p, totalPages));
+        load();
+    }
+    document.getElementById('btn-prev').onclick = () => goPage(state.page - 1);
+    document.getElementById('btn-next').onclick = () => goPage(state.page + 1);
+
+    document.getElementById('search').addEventListener('input', e => {
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+            state.search = e.target.value.trim();
+            state.page = 1;
+            load();
+        }, 300);
+    });
+
+    (async function init() {
+        const fromUrl = readUrl();
+        await load(true);
+        // Nothing asked for in the URL and an event is live: open its standings.
+        const run = runningEvent();
+        if (!fromUrl && run && state.view === 'players') setView('event', { event: run.id });
+    })();
+    </script>
+</body>
+</html>

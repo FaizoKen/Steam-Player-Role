@@ -1,15 +1,31 @@
+//! The per-server player list: verified Steam players, playtime rankings for
+//! the server's games, and playtime events.
+//!
+//! Who may see it: members of the server (or only managers, per the
+//! server's `view_permission`), checked through the Auth Gateway on every
+//! request. Starting, ending and deleting events and the CSV export need
+//! Manage Server. Nothing here calls Steam: every number is read from the
+//! cache the refresh worker keeps (see `services::playtime`).
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use axum_extra::extract::CookieJar;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::AppError;
+use crate::services::csrf;
+use crate::services::playtime::{self, Board, BoardQuery};
 use crate::services::session::verify_session;
 use crate::AppState;
+
+const PLAYERS_TEMPLATE: &str = include_str!("../../templates/players.html");
 
 #[derive(Deserialize)]
 pub struct PlayersQuery {
@@ -18,6 +34,12 @@ pub struct PlayersQuery {
     sort: Option<String>,
     order: Option<String>,
     search: Option<String>,
+    /// Rank this game's playtime (must be one of the server's games).
+    app_id: Option<i64>,
+    /// Show this event's standings.
+    event_id: Option<i64>,
+    /// `1` adds the server's games, events and the viewer's role.
+    meta: Option<u8>,
 }
 
 fn sort_column(key: &str) -> Option<&'static str> {
@@ -34,312 +56,12 @@ fn sort_column(key: &str) -> Option<&'static str> {
 }
 
 pub fn render_players_page(base_url: &str) -> String {
-    format!(
-        r##"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Steam Player Roles - Player List</title>
-    <link rel="icon" href="{base_url}/favicon.ico" type="image/x-icon">
-    <meta name="description" content="View verified Steam players in this Discord server.">
-    <meta name="theme-color" content="#1b2838">
-    <style>
-        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-        body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 1060px; margin: 0 auto; padding: 32px 20px; background: #1b2838; color: #c7d5e0; min-height: 100vh; }}
-        .header {{ margin-bottom: 24px; }}
-        .header-top {{ display: flex; align-items: center; gap: 10px; margin-bottom: 6px; justify-content: space-between; }}
-        .header-title {{ display: flex; align-items: center; gap: 10px; }}
-        .header-top h1 {{ color: #66c0f4; font-size: 24px; }}
-        .powered {{ font-size: 11px; color: #7a8a99; background: #2a475e; padding: 2px 8px; border-radius: 4px; }}
-        .powered a {{ color: #66c0f4; text-decoration: none; }}
-        .guild-name {{ color: #c7d5e0; font-size: 18px; font-weight: 600; }}
-        .guild-label {{ color: #7a8a99; font-size: 13px; margin-top: 2px; }}
-
-        .card {{ background: #2a475e; padding: 22px; border-radius: 10px; border: 1px solid #3a6186; }}
-        .msg {{ padding: 10px 14px; border-radius: 6px; margin: 12px 0; font-size: 13px; line-height: 1.5; }}
-        .msg-error {{ background: #1c0a0a; color: #fca5a5; border: 1px solid #7f1d1d; }}
-        .hidden {{ display: none !important; }}
-
-        .toolbar {{ display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }}
-        .search-wrap {{ position: relative; flex: 1; max-width: 340px; }}
-        .search-wrap svg {{ position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: #7a8a99; pointer-events: none; }}
-        .search-wrap input {{ width: 100%; padding: 8px 12px 8px 34px; font-size: 13px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; font-family: inherit; transition: border-color .15s; }}
-        .search-wrap input:focus {{ outline: none; border-color: #66c0f4; }}
-        .search-hint {{ color: #7a8a99; font-size: 11px; margin-top: 4px; }}
-        .badge {{ display: inline-flex; align-items: center; gap: 5px; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 500; background: #1b2838; color: #8f9bab; border: 1px solid #3a6186; white-space: nowrap; }}
-
-        .table-wrap {{ overflow-x: auto; }}
-        table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-        th, td {{ padding: 9px 12px; text-align: left; white-space: nowrap; }}
-        th {{ color: #7a8a99; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid #3a6186; cursor: pointer; user-select: none; transition: color .15s; }}
-        th:hover {{ color: #c7d5e0; }}
-        th.sorted-asc::after {{ content: ' \25B2'; font-size: 9px; }}
-        th.sorted-desc::after {{ content: ' \25BC'; font-size: 9px; }}
-        td {{ border-bottom: 1px solid #1b2838; }}
-        tr:hover td {{ background: #1b283880; }}
-        .col-name {{ color: #c7d5e0; font-weight: 500; }}
-        .col-steamid {{ font-family: 'Courier New', monospace; }}
-        .col-steamid a {{ color: #66c0f4; text-decoration: none; }}
-        .col-steamid a:hover {{ text-decoration: underline; }}
-        .col-num {{ color: #66c0f4; text-align: right; }}
-        th.col-num {{ text-align: right; }}
-        .col-date {{ color: #7a8a99; font-size: 12px; }}
-
-        .empty-state {{ text-align: center; padding: 40px 20px; color: #7a8a99; }}
-        .empty-state p {{ font-size: 14px; margin-bottom: 4px; }}
-        .empty-state .hint {{ font-size: 12px; }}
-
-        .pagination {{ display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 16px; font-size: 13px; }}
-        .pagination button {{ padding: 6px 14px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; cursor: pointer; font-family: inherit; font-size: 13px; transition: all .15s; }}
-        .pagination button:hover:not(:disabled) {{ background: #2a475e; border-color: #66c0f4; }}
-        .pagination button:disabled {{ opacity: 0.3; cursor: not-allowed; }}
-        .pagination .page-info {{ color: #7a8a99; }}
-
-        .logout-btn {{ padding: 6px 14px; border-radius: 6px; border: 1px solid #3a6186; background: #1b2838; color: #c7d5e0; cursor: pointer; font-family: inherit; font-size: 12px; transition: all .15s; }}
-        .logout-btn:hover {{ background: #2a475e; border-color: #ef4444; color: #fca5a5; }}
-
-        .login-btn {{ display: inline-block; padding: 10px 22px; border-radius: 6px; background: #5865f2; color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; font-family: inherit; transition: background .15s; }}
-        .login-btn:hover {{ background: #4752c4; }}
-    </style>
-</head>
-<body>
-    <div class="header">
-        <div class="header-top">
-            <div class="header-title">
-                <h1>Steam Player Roles</h1>
-                <span class="powered">Powered by <a href="https://rolelogic.faizo.net" target="_blank" rel="noopener">RoleLogic</a></span>
-            </div>
-            <form id="logout-form" class="logout-form" method="POST" action="/auth/logout">
-                <button type="submit" class="logout-btn">Logout</button>
-            </form>
-        </div>
-        <p class="guild-name" id="guild-name">Verified Players</p>
-        <p class="guild-label" id="guild-label">Loading guild info...</p>
-    </div>
-
-    <div id="loading" class="card"><p style="color:#7a8a99;">Loading player data...</p></div>
-    <div id="error-msg" class="hidden"></div>
-
-    <div id="login-prompt" class="card hidden" style="text-align:center;">
-        <p style="color:#c7d5e0; font-size:15px; margin-bottom:6px;">You are not signed in.</p>
-        <p style="color:#7a8a99; font-size:13px; margin-bottom:18px;">Sign in with Discord to view this server's verified Steam players.</p>
-        <a id="login-link" class="login-btn" href="#">Login with Discord</a>
-    </div>
-
-    <div id="content" class="hidden">
-        <div class="card">
-            <div class="toolbar">
-                <div>
-                    <div class="search-wrap">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                        <input type="text" id="search" placeholder="Search players..." />
-                    </div>
-                    <p class="search-hint">Search by Steam name, Steam ID, or Discord ID</p>
-                </div>
-                <span class="badge" id="player-count"></span>
-            </div>
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th data-key="steam_name">Steam Name</th>
-                            <th data-key="steam_id">Steam ID</th>
-                            <th data-key="steam_level" class="col-num">Level</th>
-                            <th data-key="total_games_owned" class="col-num">Games</th>
-                            <th data-key="country_code">Country</th>
-                            <th data-key="fetched_at">Last Updated</th>
-                        </tr>
-                    </thead>
-                    <tbody id="tbody"></tbody>
-                </table>
-            </div>
-            <div id="empty-state" class="empty-state hidden">
-                <p>No players found</p>
-                <p class="hint" id="empty-hint">Try a different search term</p>
-            </div>
-            <div class="pagination" id="pagination">
-                <button id="btn-prev" onclick="goPage(state.page-1)">Prev</button>
-                <span class="page-info" id="page-info"></span>
-                <button id="btn-next" onclick="goPage(state.page+1)">Next</button>
-            </div>
-        </div>
-    </div>
-
-    <script>
-    const parts = window.location.pathname.split('/').filter(Boolean);
-    const guildId = parts[parts.indexOf('players') + 1] || '';
-    const PER_PAGE = 20;
-    const NUM_COLS = ['steam_level','total_games_owned'];
-
-    (function setupAuthLinks() {{
-        const returnTo = window.location.pathname + window.location.search;
-        const form = document.getElementById('logout-form');
-        if (form) form.action = '/auth/logout?return_to=' + encodeURIComponent(returnTo);
-        const loginLink = document.getElementById('login-link');
-        if (loginLink) loginLink.href = '/auth/login?return_to=' + encodeURIComponent(returnTo);
-    }})();
-
-    const state = {{ page: 1, sort: 'steam_level', order: 'desc', search: '', total: 0 }};
-    let debounceTimer = null;
-
-    function timeAgo(iso) {{
-        if (!iso) return '-';
-        const diff = Date.now() - new Date(iso).getTime();
-        const mins = Math.floor(diff / 60000);
-        if (mins < 1) return 'just now';
-        if (mins < 60) return mins + 'm ago';
-        const hrs = Math.floor(mins / 60);
-        if (hrs < 24) return hrs + 'h ago';
-        const days = Math.floor(hrs / 24);
-        return days + 'd ago';
-    }}
-
-    function esc(s) {{
-        const d = document.createElement('div');
-        d.textContent = s;
-        return d.innerHTML;
-    }}
-
-    function render(players) {{
-        const tbody = document.getElementById('tbody');
-        const emptyEl = document.getElementById('empty-state');
-        tbody.innerHTML = '';
-        if (players.length === 0) {{
-            emptyEl.classList.remove('hidden');
-            document.getElementById('empty-hint').textContent = state.search
-                ? 'No results for "' + state.search + '"'
-                : 'No verified players in this guild yet';
-        }} else {{
-            emptyEl.classList.add('hidden');
-        }}
-        players.forEach(p => {{
-            const tr = document.createElement('tr');
-            tr.innerHTML =
-                '<td class="col-name">' + esc(p.steam_name || '-') + '</td>' +
-                '<td class="col-steamid"><a href="https://steamcommunity.com/profiles/' + esc(p.steam_id) + '" target="_blank" rel="noopener">' + esc(p.steam_id) + '</a></td>' +
-                '<td class="col-num">' + (p.steam_level || 0) + '</td>' +
-                '<td class="col-num">' + (p.total_games_owned || 0) + '</td>' +
-                '<td>' + esc(p.country_code || '-') + '</td>' +
-                '<td class="col-date">' + timeAgo(p.fetched_at) + '</td>';
-            tbody.appendChild(tr);
-        }});
-    }}
-
-    function updatePagination() {{
-        const totalPages = Math.max(1, Math.ceil(state.total / PER_PAGE));
-        document.getElementById('player-count').textContent = state.total + ' player' + (state.total !== 1 ? 's' : '');
-        document.getElementById('page-info').textContent = 'Page ' + state.page + ' of ' + totalPages;
-        document.getElementById('btn-prev').disabled = state.page <= 1;
-        document.getElementById('btn-next').disabled = state.page >= totalPages;
-        document.getElementById('pagination').classList.toggle('hidden', state.total <= PER_PAGE);
-    }}
-
-    function updateSortUI() {{
-        document.querySelectorAll('th[data-key]').forEach(h => {{
-            h.classList.remove('sorted-asc', 'sorted-desc');
-            if (h.dataset.key === state.sort) h.classList.add('sorted-' + state.order);
-        }});
-    }}
-
-    async function fetchData() {{
-        const params = new URLSearchParams({{
-            page: state.page, per_page: PER_PAGE,
-            sort: state.sort, order: state.order
-        }});
-        if (state.search) params.set('search', state.search);
-        const res = await fetch('{base_url}/players/' + encodeURIComponent(guildId) + '/data?' + params, {{ credentials: 'same-origin' }});
-        if (res.status === 401) {{
-            const data = await res.json().catch(() => ({{}}));
-            const err = new Error(data.error || 'You are not signed in.');
-            err.authRequired = true;
-            throw err;
-        }}
-        if (!res.ok) {{
-            const data = await res.json().catch(() => ({{}}));
-            throw new Error(data.error || 'Failed to load player data');
-        }}
-        return res.json();
-    }}
-
-    async function load() {{
-        try {{
-            const data = await fetchData();
-            state.total = data.total;
-            if (data.guild_name) {{
-                document.getElementById('guild-name').textContent = data.guild_name;
-                document.getElementById('guild-label').textContent = 'Verified Steam players';
-                document.title = data.guild_name + ' - Steam Player Roles';
-            }} else {{
-                document.getElementById('guild-name').textContent = 'Verified Players';
-                document.getElementById('guild-label').textContent = 'Steam player list';
-            }}
-            render(data.players);
-            updatePagination();
-            updateSortUI();
-            document.getElementById('loading').classList.add('hidden');
-            document.getElementById('content').classList.remove('hidden');
-            document.getElementById('error-msg').classList.add('hidden');
-        }} catch (e) {{
-            document.getElementById('loading').classList.add('hidden');
-            if (e && e.authRequired) {{
-                document.getElementById('login-prompt').classList.remove('hidden');
-                document.getElementById('error-msg').classList.add('hidden');
-                document.getElementById('content').classList.add('hidden');
-                const form = document.getElementById('logout-form');
-                if (form) form.classList.add('hidden');
-                document.getElementById('guild-name').textContent = 'Verified Players';
-                document.getElementById('guild-label').textContent = 'Sign in to view this server\'s player list';
-            }} else {{
-                document.getElementById('guild-name').textContent = 'Verified Players';
-                document.getElementById('guild-label').textContent = '';
-                const el = document.getElementById('error-msg');
-                el.className = 'msg msg-error';
-                el.textContent = e.message;
-                el.classList.remove('hidden');
-            }}
-        }}
-    }}
-
-    function goPage(p) {{
-        const totalPages = Math.max(1, Math.ceil(state.total / PER_PAGE));
-        state.page = Math.max(1, Math.min(p, totalPages));
-        load();
-    }}
-
-    document.querySelectorAll('th[data-key]').forEach(th => {{
-        th.addEventListener('click', () => {{
-            const key = th.dataset.key;
-            if (state.sort === key) {{
-                state.order = state.order === 'asc' ? 'desc' : 'asc';
-            }} else {{
-                state.sort = key;
-                state.order = NUM_COLS.includes(key) ? 'desc' : 'asc';
-            }}
-            state.page = 1;
-            load();
-        }});
-    }});
-
-    document.getElementById('search').addEventListener('input', e => {{
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {{
-            state.search = e.target.value.trim();
-            state.page = 1;
-            load();
-        }}, 300);
-    }});
-
-    load();
-    </script>
-</body>
-</html>"##
-    )
+    PLAYERS_TEMPLATE.replace("__BASE_URL__", base_url)
 }
 
 pub async fn players_page(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
-        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         state.players_html.clone(),
     )
 }
@@ -361,7 +83,7 @@ async fn auth_gateway_get(
     let resp = state
         .http
         .get(&url)
-        .header(axum::http::header::COOKIE, cookie_header)
+        .header(header::COOKIE, cookie_header)
         .send()
         .await
         .map_err(|e| {
@@ -410,18 +132,25 @@ async fn fetch_guild_permission(
     Ok((is_member, is_manager))
 }
 
+struct GuildMembers {
+    ids: Vec<String>,
+    /// Discord usernames the gateway knows, by Discord id.
+    usernames: HashMap<String, String>,
+    guild_name: Option<String>,
+}
+
 async fn fetch_guild_members(
     state: &Arc<AppState>,
     guild_id: &str,
     session_cookie_value: &str,
-) -> Result<(Vec<String>, Option<String>), AppError> {
+) -> Result<GuildMembers, AppError> {
     let path = format!(
         "/auth/guild_members?guild_id={}&plugin=steam-player-role",
         urlencoding::encode(guild_id)
     );
     let body = auth_gateway_get(state, &path, session_cookie_value).await?;
 
-    let discord_ids: Vec<String> = body
+    let ids: Vec<String> = body
         .get("discord_ids")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -431,32 +160,53 @@ async fn fetch_guild_members(
         })
         .unwrap_or_default();
 
+    let usernames: HashMap<String, String> = body
+        .get("usernames")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let guild_name = body
         .get("guild_name")
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    Ok((discord_ids, guild_name))
+    Ok(GuildMembers {
+        ids,
+        usernames,
+        guild_name,
+    })
 }
 
-pub async fn players_data(
-    State(state): State<Arc<AppState>>,
-    Path(guild_id): Path<String>,
-    jar: CookieJar,
-    Query(query): Query<PlayersQuery>,
-) -> Result<Json<Value>, AppError> {
+/// Who is looking at a server's player list, after every access check.
+struct Viewer {
+    discord_id: String,
+    is_manager: bool,
+    members: GuildMembers,
+}
+
+/// Session → the server has a player list → the caller is a member (and a
+/// manager, when the list is managers-only). Every player-list route starts
+/// here, so the reads and the manager actions share one set of checks.
+async fn load_viewer(
+    state: &Arc<AppState>,
+    jar: &CookieJar,
+    guild_id: &str,
+) -> Result<Viewer, AppError> {
     let session_cookie = jar.get("rl_session").ok_or_else(|| {
         AppError::UnauthorizedWith("No session cookie found. Please log in.".into())
     })?;
-
     let cookie_value = session_cookie.value();
 
-    let (_viewer_discord_id, _) = verify_session(cookie_value, &state.config.session_secret)
-        .ok_or_else(|| {
+    let (discord_id, _) =
+        verify_session(cookie_value, &state.config.session_secret).ok_or_else(|| {
             AppError::UnauthorizedWith("Session verification failed. Please re-login.".into())
         })?;
 
-    // Check guild settings
     let guild_row: Option<(bool, String)> = sqlx::query_as(
         "SELECT \
            EXISTS(SELECT 1 FROM role_links WHERE guild_id = $1) AS has_link, \
@@ -465,7 +215,7 @@ pub async fn players_data(
              'members' \
            ) AS view_permission",
     )
-    .bind(&guild_id)
+    .bind(guild_id)
     .fetch_optional(&state.pool)
     .await?;
 
@@ -477,12 +227,10 @@ pub async fn players_data(
     }
     let members_allowed = view_permission == "members";
 
-    let (_, is_manager) = fetch_guild_permission(&state, &guild_id, session_cookie.value()).await?;
+    let (_, is_manager) = fetch_guild_permission(state, guild_id, cookie_value).await?;
+    let members = fetch_guild_members(state, guild_id, cookie_value).await?;
 
-    let (member_ids, ag_guild_name) =
-        fetch_guild_members(&state, &guild_id, session_cookie.value()).await?;
-
-    if member_ids.is_empty() {
+    if members.ids.is_empty() {
         return Err(AppError::Forbidden(
             "You must be a member of this server to view its player list.".into(),
         ));
@@ -494,21 +242,143 @@ pub async fn players_data(
         ));
     }
 
+    Ok(Viewer {
+        discord_id,
+        is_manager,
+        members,
+    })
+}
+
+fn require_manager_viewer(viewer: &Viewer) -> Result<(), AppError> {
+    if viewer.is_manager {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(
+            "You need Manage Server to do this.".into(),
+        ))
+    }
+}
+
+/// The board a request asks for, checked against this server: an event must
+/// be one of its events, a game one of the games its role links use.
+async fn resolve_board(
+    state: &Arc<AppState>,
+    guild_id: &str,
+    app_id: Option<i64>,
+    event_id: Option<i64>,
+) -> Result<Option<(Board, Option<playtime::EventInfo>)>, AppError> {
+    if let Some(event_id) = event_id {
+        let event = playtime::get_event(&state.pool, guild_id, event_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("That event doesn't exist in this server.".into()))?;
+        return Ok(Some((
+            Board::Event {
+                event_id,
+                guild_id: guild_id.to_string(),
+            },
+            Some(event),
+        )));
+    }
+    if let Some(app_id) = app_id {
+        let games = playtime::guild_app_ids(&state.pool, guild_id).await?;
+        if !games.contains(&app_id) {
+            return Err(AppError::NotFound(
+                "This server's roles don't use that game, so it has no playtime ranking.".into(),
+            ));
+        }
+        return Ok(Some((Board::Game { app_id }, None)));
+    }
+    Ok(None)
+}
+
+/// The server's games (with names) and events, for the page's tabs.
+async fn page_meta(
+    state: &Arc<AppState>,
+    guild_id: &str,
+    viewer: &Viewer,
+) -> Result<Value, AppError> {
+    let app_ids = playtime::guild_app_ids(&state.pool, guild_id).await?;
+    let events = playtime::list_events(&state.pool, guild_id).await?;
+    let mut names = playtime::game_names(&state.pool, &app_ids, &viewer.members.ids).await?;
+    for e in &events {
+        if let Some(n) = &e.app_name {
+            names.entry(e.app_id).or_insert_with(|| n.clone());
+        }
+    }
+    let games: Vec<Value> = app_ids
+        .iter()
+        .map(|id| json!({ "app_id": id, "name": names.get(id) }))
+        .collect();
+    Ok(json!({
+        "games": games,
+        "events": events,
+        "is_manager": viewer.is_manager,
+        "max_event_days": playtime::MAX_EVENT_DAYS,
+    }))
+}
+
+pub async fn players_data(
+    State(state): State<Arc<AppState>>,
+    Path(guild_id): Path<String>,
+    jar: CookieJar,
+    Query(query): Query<PlayersQuery>,
+) -> Result<Json<Value>, AppError> {
+    let viewer = load_viewer(&state, &jar, &guild_id).await?;
+
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * per_page;
+    let desc = !matches!(query.order.as_deref(), Some("asc"));
+    let search = query.search.as_deref().unwrap_or("").trim().to_string();
+
+    let meta = if query.meta == Some(1) {
+        Some(page_meta(&state, &guild_id, &viewer).await?)
+    } else {
+        None
+    };
+
+    if let Some((board, event)) =
+        resolve_board(&state, &guild_id, query.app_id, query.event_id).await?
+    {
+        let (rows, total) = playtime::board_rows(
+            &state.pool,
+            &BoardQuery {
+                board: &board,
+                member_ids: &viewer.members.ids,
+                usernames: &viewer.members.usernames,
+                search: &search,
+                sort: query.sort.as_deref(),
+                desc,
+                limit: Some(per_page),
+                offset,
+            },
+        )
+        .await?;
+        let (view, app_id) = match (&board, &event) {
+            (Board::Event { .. }, Some(e)) => ("event", e.app_id),
+            (Board::Game { app_id }, _) => ("game", *app_id),
+            (Board::Event { .. }, None) => ("event", 0),
+        };
+        return Ok(Json(json!({
+            "view": view,
+            "app_id": app_id,
+            "event": event,
+            "rows": rows,
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "guild_name": viewer.members.guild_name,
+            "meta": meta,
+        })));
+    }
 
     let order_col = query
         .sort
         .as_deref()
         .and_then(sort_column)
         .unwrap_or("uc.steam_level");
-    let order_dir = match query.order.as_deref() {
-        Some("asc") => "ASC",
-        _ => "DESC",
-    };
+    let order_dir = if desc { "DESC" } else { "ASC" };
 
-    let search = query.search.as_deref().unwrap_or("").trim();
     let has_search = !search.is_empty();
     let search_pattern = format!("%{search}%");
 
@@ -540,7 +410,7 @@ pub async fn players_data(
     use sqlx::Row;
     let rows = if has_search {
         sqlx::query(&sql)
-            .bind(&member_ids)
+            .bind(&viewer.members.ids)
             .bind(per_page)
             .bind(offset)
             .bind(&search_pattern)
@@ -548,7 +418,7 @@ pub async fn players_data(
             .await?
     } else {
         sqlx::query(&sql)
-            .bind(&member_ids)
+            .bind(&viewer.members.ids)
             .bind(per_page)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -560,7 +430,7 @@ pub async fn players_data(
     let players: Vec<Value> = rows
         .iter()
         .map(|r| {
-            let fetched_at: chrono::DateTime<chrono::Utc> = r.get("fetched_at");
+            let fetched_at: DateTime<Utc> = r.get("fetched_at");
             json!({
                 "steam_id": r.get::<String, _>("steam_id"),
                 "steam_name": r.get::<Option<String>, _>("steam_name"),
@@ -574,10 +444,173 @@ pub async fn players_data(
         .collect();
 
     Ok(Json(json!({
+        "view": "players",
         "players": players,
         "total": total,
         "page": page,
         "per_page": per_page,
-        "guild_name": ag_guild_name,
+        "guild_name": viewer.members.guild_name,
+        "meta": meta,
     })))
+}
+
+// ── Manager actions ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct StartEventBody {
+    pub app_id: i64,
+    /// Planned end (RFC 3339). Absent or null: until a manager ends it.
+    #[serde(default)]
+    pub ends_at: Option<DateTime<Utc>>,
+}
+
+/// `POST /players/{guild_id}/events` — start an event on one of the
+/// server's games. Baselines every linked member from the cache.
+pub async fn start_event(
+    State(state): State<Arc<AppState>>,
+    Path(guild_id): Path<String>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(body): Json<StartEventBody>,
+) -> Result<Json<Value>, AppError> {
+    csrf::verify_origin(&headers, &state.allowed_origins)?;
+    let viewer = load_viewer(&state, &jar, &guild_id).await?;
+    require_manager_viewer(&viewer)?;
+
+    let games = playtime::guild_app_ids(&state.pool, &guild_id).await?;
+    if !games.contains(&body.app_id) {
+        return Err(AppError::BadRequest(
+            "Pick one of the games this server's roles use.".into(),
+        ));
+    }
+    let ends_at = playtime::validate_ends_at(body.ends_at, Utc::now())?;
+    let names = playtime::game_names(&state.pool, &[body.app_id], &viewer.members.ids).await?;
+
+    let event_id = playtime::start_event(
+        &state.pool,
+        &guild_id,
+        body.app_id,
+        names.get(&body.app_id).map(String::as_str),
+        ends_at,
+        &viewer.discord_id,
+        &viewer.members.ids,
+    )
+    .await?;
+
+    tracing::info!(
+        guild_id,
+        event_id,
+        app_id = body.app_id,
+        "Playtime event started"
+    );
+    Ok(Json(json!({ "success": true, "event_id": event_id })))
+}
+
+/// `POST /players/{guild_id}/events/{event_id}/end` — end now and freeze the
+/// standings.
+pub async fn end_event(
+    State(state): State<Arc<AppState>>,
+    Path((guild_id, event_id)): Path<(String, i64)>,
+    jar: CookieJar,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    csrf::verify_origin(&headers, &state.allowed_origins)?;
+    let viewer = load_viewer(&state, &jar, &guild_id).await?;
+    require_manager_viewer(&viewer)?;
+
+    if !playtime::end_event(
+        &state.pool,
+        event_id,
+        Some(guild_id.as_str()),
+        Some(viewer.discord_id.as_str()),
+    )
+    .await?
+    {
+        return Err(AppError::Conflict(
+            "That event isn't running any more. Reload to see its results.".into(),
+        ));
+    }
+    tracing::info!(guild_id, event_id, "Playtime event ended by a manager");
+    Ok(Json(json!({ "success": true })))
+}
+
+/// `DELETE /players/{guild_id}/events/{event_id}` — remove an event and its
+/// standings (running or ended).
+pub async fn delete_event(
+    State(state): State<Arc<AppState>>,
+    Path((guild_id, event_id)): Path<(String, i64)>,
+    jar: CookieJar,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    csrf::verify_origin(&headers, &state.allowed_origins)?;
+    let viewer = load_viewer(&state, &jar, &guild_id).await?;
+    require_manager_viewer(&viewer)?;
+
+    if !playtime::delete_event(&state.pool, &guild_id, event_id).await? {
+        return Err(AppError::NotFound(
+            "That event doesn't exist in this server.".into(),
+        ));
+    }
+    tracing::info!(guild_id, event_id, "Playtime event deleted");
+    Ok(Json(json!({ "success": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ExportQuery {
+    app_id: Option<i64>,
+    event_id: Option<i64>,
+}
+
+/// `GET /players/{guild_id}/export.csv?app_id=…|event_id=…` — the whole
+/// board as CSV, for managers.
+pub async fn export_csv(
+    State(state): State<Arc<AppState>>,
+    Path(guild_id): Path<String>,
+    jar: CookieJar,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, AppError> {
+    let viewer = load_viewer(&state, &jar, &guild_id).await?;
+    require_manager_viewer(&viewer)?;
+
+    let Some((board, _)) = resolve_board(&state, &guild_id, query.app_id, query.event_id).await?
+    else {
+        return Err(AppError::BadRequest(
+            "Choose a game or an event to export.".into(),
+        ));
+    };
+
+    let (rows, _) = playtime::board_rows(
+        &state.pool,
+        &BoardQuery {
+            board: &board,
+            member_ids: &viewer.members.ids,
+            usernames: &viewer.members.usernames,
+            search: "",
+            sort: None,
+            desc: true,
+            limit: None,
+            offset: 0,
+        },
+    )
+    .await?;
+
+    let today = Utc::now().format("%Y-%m-%d");
+    let filename = match &board {
+        Board::Event { event_id, .. } => format!("playtime-event-{event_id}-{today}.csv"),
+        Board::Game { app_id } => format!("playtime-{app_id}-{today}.csv"),
+    };
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        playtime::board_csv(&board, &rows),
+    )
+        .into_response())
 }

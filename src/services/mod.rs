@@ -2,6 +2,7 @@ pub mod auth;
 pub mod auth_gateway;
 pub mod condition_eval;
 pub mod csrf;
+pub mod playtime;
 pub mod quota;
 pub mod rl_token;
 pub mod rolelogic;

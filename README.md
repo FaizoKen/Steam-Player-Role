@@ -80,7 +80,24 @@ All routes are nested under `/steam-player-role`:
 | `POST`   | `/verify/sync`             | Re-evaluate a linked member's roles from cached data (once a minute; sent by the verify page) |
 | `POST`   | `/verify/logout`           | Clear the `rl_session` cookie                         |
 | `GET`    | `/players/{guild_id}`      | Player list page                                      |
-| `GET`    | `/players/{guild_id}/data` | Paginated player data (JSON)                          |
+| `GET`    | `/players/{guild_id}/data` | Paginated player data (JSON); `app_id=` ranks a game's playtime, `event_id=` shows an event's standings, `meta=1` adds the server's games/events |
+| `POST`   | `/players/{guild_id}/events` | Start a playtime event (Manage Server)              |
+| `POST`   | `/players/{guild_id}/events/{event_id}/end` | End an event now and freeze its standings (Manage Server) |
+| `DELETE` | `/players/{guild_id}/events/{event_id}` | Delete an event and its standings (Manage Server) |
+| `GET`    | `/players/{guild_id}/export.csv` | A game ranking or event as CSV (Manage Server)  |
+
+## Playtime rankings & events
+
+The player list has a tab for each game the server's role links use with library data (owns the game, total playtime, recent playtime). Each tab ranks the server's linked members by all-time hours or by the last two weeks. Only those games are offered: those conditions are what make the plugin fetch libraries at all, so the data is always there, and members only ever see hours for games their server chose.
+
+**Events.** A manager can start an event on one of those games, with an optional end time. The tab then ranks *hours played since the start*: Steam reports only lifetime playtime, so each member's lifetime minutes are recorded once (the baseline) and the event shows "latest reading − baseline".
+
+- Members present at the start are baselined from their latest cached reading. Anyone who links Steam, joins the server or makes their library public later is baselined from their first reading after that (re-checked once, right away), so hours played before the event never count.
+- While an event runs, its participants are re-checked on the base refresh cadence (no stability stretch, no inactivity multiplier), so someone who starts playing shows up within one interval. The base is sized so every user at it fits the daily quota.
+- Ending the event (by a manager, at its end time, or after 90 days without one) freezes each participant's latest reading; the results stay viewable and exportable. One event runs per server at a time, and the newest 20 are kept.
+- A member whose Steam "Game details" are private shows as *Private* and isn't ranked. Unlinking removes the member from every event.
+
+None of this calls Steam: rankings, events and exports read the cache the refresh worker already keeps. While an event runs, a background task makes one Auth Gateway call per running event every five minutes to enrol late members.
 
 ## Conditions
 

@@ -887,6 +887,11 @@ pub async fn unlink(
         .bind(&account.0)
         .execute(&state.pool)
         .await?;
+    // Their hours leave every playtime event's standings too.
+    sqlx::query("DELETE FROM playtime_event_entries WHERE steam_id = $1")
+        .bind(&account.0)
+        .execute(&state.pool)
+        .await?;
 
     let _ = state
         .player_sync_tx

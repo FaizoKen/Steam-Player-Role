@@ -55,6 +55,9 @@ pub enum AppError {
     #[error("Configuration was changed in another tab")]
     StaleVersion,
 
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -106,6 +109,7 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "This configuration was changed in another tab. Reload to get the latest, then re-apply your edit.",
             ),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.as_str()),
             AppError::Internal(e) => {
                 tracing::error!("Internal error: {e}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")

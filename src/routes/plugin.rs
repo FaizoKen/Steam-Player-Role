@@ -149,6 +149,17 @@ pub async fn delete_config(
         return Err(AppError::Unauthorized);
     }
 
+    // The server's last role link took its player list with it, so its
+    // playtime events go too (a running one would otherwise keep its
+    // participants on the base refresh cadence for nothing).
+    sqlx::query(
+        "DELETE FROM playtime_events WHERE guild_id = $1 \
+         AND NOT EXISTS (SELECT 1 FROM role_links WHERE guild_id = $1)",
+    )
+    .bind(&body.guild_id)
+    .execute(&state.pool)
+    .await?;
+
     tracing::info!(
         guild_id = body.guild_id,
         role_id = body.role_id,

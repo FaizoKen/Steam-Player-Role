@@ -90,6 +90,26 @@ fn compute_interval(base: i64, is_active: bool, streak: i32, max_stable: i64) ->
     (raw * stability_factor(streak)).min(max_stable.max(MAX_REFRESH_SECS))
 }
 
+/// Refresh interval for one user. A participant in a running playtime event
+/// is re-checked on the base cadence — no inactivity multiplier, no
+/// stability stretch: their hours are being ranked, and a stretched interval
+/// would keep a member who starts playing off the board for days. The base
+/// is sized so every user at it fits the daily quota, so this never asks for
+/// more than the budget was built for.
+fn refresh_interval(
+    base: i64,
+    is_active: bool,
+    in_event: bool,
+    streak: i32,
+    max_stable: i64,
+) -> i64 {
+    if in_event {
+        compute_interval(base, true, 0, max_stable)
+    } else {
+        compute_interval(base, is_active, streak, max_stable)
+    }
+}
+
 // ── Global fetch needs (derived from role-link conditions) ─────────────────
 
 /// Which Steam data classes any role link's conditions actually reference.
@@ -328,6 +348,8 @@ struct BatchUser {
     discord_id: String,
     linked_at: chrono::DateTime<chrono::Utc>,
     is_active: bool,
+    /// Has a baseline in a running playtime event.
+    in_event: bool,
     prev_streak: i32,
     prev_hash: String,
 }
@@ -436,9 +458,12 @@ async fn process_batch(
     // vanished between claim and here are skipped; their cache row is dead
     // weight until relink and the lease keeps them out of the scan meanwhile.
     let steam_ids: Vec<String> = claimed.iter().map(|(sid, _, _)| sid.clone()).collect();
-    let info_rows = sqlx::query_as::<_, (String, String, chrono::DateTime<chrono::Utc>, bool)>(
+    let info_rows = sqlx::query_as::<_, (String, String, chrono::DateTime<chrono::Utc>, bool, bool)>(
         "SELECT la.steam_id, la.discord_id, la.linked_at, \
-         EXISTS(SELECT 1 FROM role_assignments ra WHERE ra.discord_id = la.discord_id) AS is_active \
+         EXISTS(SELECT 1 FROM role_assignments ra WHERE ra.discord_id = la.discord_id) AS is_active, \
+         EXISTS(SELECT 1 FROM playtime_event_entries pe \
+                JOIN playtime_events e ON e.id = pe.event_id \
+                WHERE pe.steam_id = la.steam_id AND e.ended_at IS NULL) AS in_event \
          FROM linked_accounts la WHERE la.steam_id = ANY($1)",
     )
     .bind(&steam_ids)
@@ -446,22 +471,24 @@ async fn process_batch(
     .await
     .unwrap_or_default();
 
-    let info: HashMap<String, (String, chrono::DateTime<chrono::Utc>, bool)> = info_rows
+    let info: HashMap<String, (String, chrono::DateTime<chrono::Utc>, bool, bool)> = info_rows
         .into_iter()
-        .map(|(sid, did, linked, active)| (sid, (did, linked, active)))
+        .map(|(sid, did, linked, active, in_event)| (sid, (did, linked, active, in_event)))
         .collect();
 
     let users: Vec<BatchUser> = claimed
         .into_iter()
         .filter_map(|(steam_id, prev_streak, prev_hash)| {
-            info.get(&steam_id).map(|(did, linked, active)| BatchUser {
-                steam_id,
-                discord_id: did.clone(),
-                linked_at: *linked,
-                is_active: *active,
-                prev_streak,
-                prev_hash,
-            })
+            info.get(&steam_id)
+                .map(|(did, linked, active, in_event)| BatchUser {
+                    steam_id,
+                    discord_id: did.clone(),
+                    linked_at: *linked,
+                    is_active: *active,
+                    in_event: *in_event,
+                    prev_streak,
+                    prev_hash,
+                })
         })
         .collect();
 
@@ -748,9 +775,10 @@ async fn refresh_user(
     } else {
         0
     };
-    let interval = compute_interval(
+    let interval = refresh_interval(
         base_interval,
         user.is_active,
+        user.in_event,
         streak,
         state.config.max_stable_refresh_secs,
     );
@@ -818,6 +846,7 @@ async fn refresh_user(
     tracing::debug!(
         steam_id = user.steam_id,
         is_active = user.is_active,
+        in_event = user.in_event,
         streak,
         interval,
         "Steam data refreshed"
@@ -917,6 +946,20 @@ mod tests {
             compute_interval(MAX_REFRESH_SECS, true, 100, 1),
             MAX_REFRESH_SECS
         );
+    }
+
+    #[test]
+    fn event_participants_stay_on_the_base_cadence() {
+        // Long-stable and role-less: normally 6x the base, then x16.
+        let normal = refresh_interval(MIN_REFRESH_SECS, false, false, 100, 604_800);
+        assert!(normal > MIN_REFRESH_SECS * 6);
+        // The same user in a running event is re-checked on the base.
+        assert_eq!(
+            refresh_interval(MIN_REFRESH_SECS, false, true, 100, 604_800),
+            MIN_REFRESH_SECS
+        );
+        // The base itself is untouched (load-sized, within the churn cap).
+        assert_eq!(refresh_interval(7_200, true, true, 0, 604_800), 7_200);
     }
 
     fn game(appid: i64, minutes: i64) -> OwnedGame {

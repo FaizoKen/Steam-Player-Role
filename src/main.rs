@@ -137,6 +137,8 @@ async fn main() {
         Arc::clone(&state),
     ));
     tokio::spawn(tasks::cleanup_expired(Arc::clone(&state)));
+    // Ends playtime events on schedule and enrols late members.
+    tokio::spawn(services::playtime::run(Arc::clone(&state)));
 
     let app = Router::new()
         .nest(
@@ -185,6 +187,23 @@ async fn main() {
                 .route(
                     "/players/{guild_id}/data",
                     get(routes::players::players_data),
+                )
+                // Playtime events + export (Manage Server)
+                .route(
+                    "/players/{guild_id}/events",
+                    post(routes::players::start_event),
+                )
+                .route(
+                    "/players/{guild_id}/events/{event_id}/end",
+                    post(routes::players::end_event),
+                )
+                .route(
+                    "/players/{guild_id}/events/{event_id}",
+                    delete(routes::players::delete_event),
+                )
+                .route(
+                    "/players/{guild_id}/export.csv",
+                    get(routes::players::export_csv),
                 )
                 // Health & static
                 .route("/favicon.ico", get(routes::health::favicon))
