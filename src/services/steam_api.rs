@@ -10,6 +10,7 @@
 //! erroring them into failure backoff.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +186,28 @@ struct GroupListInner {
 
 // ── Client ──────────────────────────────────────────────────────────────
 
+/// How long one Steam call may take, body included, unless it says otherwise.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// GetOwnedGames with app info is the one big answer Steam gives: a large
+/// library runs to hundreds of kilobytes, and Steam often streams it slowly. Under the
+/// default 10 s, the same few players failed every refresh (each try took
+/// ~11 s, the timeout plus a second), so their owned-games and playtime
+/// conditions stopped updating.
+const OWNED_GAMES_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why reading a Steam answer failed, worded so a timeout reads as one.
+/// reqwest reports a timeout that fires while the body is still arriving as
+/// "error decoding response body", the same words as malformed JSON, which
+/// hid that these failures were timeouts.
+fn read_failed(what: &str, e: &reqwest::Error) -> AppError {
+    if e.is_timeout() {
+        AppError::SteamApi(format!("Timed out reading {what} from Steam"))
+    } else {
+        AppError::SteamApi(format!("Failed to parse {what}: {e}"))
+    }
+}
+
 /// Seconds from a 429's Retry-After header, if parseable.
 fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
     resp.headers()
@@ -197,7 +220,7 @@ impl SteamApiClient {
     pub fn new(api_key: &str, quota: Arc<QuotaGovernor>) -> Self {
         Self {
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .timeout(DEFAULT_TIMEOUT)
                 .build()
                 .expect("Failed to build HTTP client"),
             api_key: api_key.to_string(),
@@ -213,6 +236,18 @@ impl SteamApiClient {
         class: Class,
         url: &str,
     ) -> Result<reqwest::Response, AppError> {
+        self.checked_get_within(quota, class, url, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::checked_get`] with its own time limit, body included.
+    async fn checked_get_within(
+        &self,
+        quota: &QuotaGovernor,
+        class: Class,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, AppError> {
         if let Outcome::Exhausted { retry_after } = quota.acquire(class).await {
             return Err(AppError::QuotaExhausted {
                 retry_after_secs: retry_after.as_secs().max(1),
@@ -222,6 +257,7 @@ impl SteamApiClient {
         let resp = self
             .http
             .get(url)
+            .timeout(timeout)
             .send()
             .await
             .map_err(|e| AppError::SteamApi(e.without_url().to_string()))?;
@@ -255,7 +291,7 @@ impl SteamApiClient {
             .await?
             .json()
             .await
-            .map_err(|e| AppError::SteamApi(format!("Failed to parse player summaries: {e}")))?;
+            .map_err(|e| read_failed("player summaries", &e))?;
         Ok(resp.response.players)
     }
 
@@ -306,11 +342,11 @@ impl SteamApiClient {
             self.api_key, steam_id
         );
         let resp: OwnedGamesResponse = self
-            .checked_get(&self.quota, class, &url)
+            .checked_get_within(&self.quota, class, &url, OWNED_GAMES_TIMEOUT)
             .await?
             .json()
             .await
-            .map_err(|e| AppError::SteamApi(format!("Failed to parse owned games: {e}")))?;
+            .map_err(|e| read_failed("owned games", &e))?;
         let library_visible = resp.response.games.is_some();
         Ok(OwnedGamesResult {
             games: resp.response.games.unwrap_or_default(),
