@@ -132,6 +132,29 @@ pub struct AppOwnership {
 }
 
 #[derive(Debug, Deserialize)]
+struct SingleGamePlaytimeResponse {
+    #[serde(default)]
+    response: SingleGamePlaytimeInner,
+}
+/// Every field is absent for an account that has never played the app
+/// (seen live: `{"response":{}}` for a non-owner).
+#[derive(Debug, Default, Deserialize)]
+struct SingleGamePlaytimeInner {
+    playtime_forever: Option<i64>,
+    playtime_2weeks: Option<i64>,
+    last_playtime: Option<i64>,
+}
+
+/// One member's playtime on one app, from the partner API. Minutes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SingleGamePlaytime {
+    pub forever: i64,
+    pub two_weeks: i64,
+    /// Unix time of the last session, when Steam gives one.
+    pub last_played: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RecentlyPlayedResponse {
     response: RecentlyPlayedInner,
 }
@@ -447,6 +470,44 @@ impl SteamApiClient {
         })
     }
 
+    /// Steamworks partner-API playtime for one app. Requires a publisher key
+    /// for that app (another app's key gets 403). Unlike the public library
+    /// it answers for private game details and for playtests, and gives
+    /// lifetime minutes even for members who haven't played lately (all
+    /// checked live). Draws from the publisher key's own governor.
+    pub async fn get_single_game_playtime(
+        &self,
+        steam_id: &str,
+        app_id: &str,
+        publisher_key: &str,
+        quota: &QuotaGovernor,
+    ) -> Result<SingleGamePlaytime, AppError> {
+        let url = format!(
+            "https://partner.steam-api.com/IPlayerService/GetSingleGamePlaytime/v1/?key={}&steamid={}&appid={}",
+            publisher_key,
+            steam_id,
+            app_id.trim()
+        );
+        let resp = self.checked_get(quota, Class::Background, &url).await?;
+
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            return Err(AppError::SteamApi(
+                "GetSingleGamePlaytime rejected the publisher key (403) — the key must be a Steamworks publisher key for this app".into(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::SteamApi(format!(
+                "GetSingleGamePlaytime returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let parsed: SingleGamePlaytimeResponse = resp.json().await.map_err(|e| {
+            AppError::SteamApi(format!("Failed to parse single game playtime: {e}"))
+        })?;
+        Ok(single_game_playtime(parsed.response))
+    }
+
     /// Games played in the last two weeks, with lifetime and two-week
     /// minutes. Unlike GetOwnedGames this lists playtests and other apps
     /// Steam keeps out of libraries (checked against a live playtest), so it
@@ -470,5 +531,45 @@ impl SteamApiClient {
                 AppError::SteamApi(format!("Failed to parse recently played games: {e}"))
             })?;
         Ok(resp.response.games.unwrap_or_default())
+    }
+}
+
+/// Absent fields (an account that never played) read as zero.
+fn single_game_playtime(r: SingleGamePlaytimeInner) -> SingleGamePlaytime {
+    SingleGamePlaytime {
+        forever: r.playtime_forever.unwrap_or(0).max(0),
+        two_weeks: r.playtime_2weeks.unwrap_or(0).max(0),
+        last_played: r.last_playtime.filter(|t| *t > 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(body: &str) -> SingleGamePlaytime {
+        let r: SingleGamePlaytimeResponse = serde_json::from_str(body).unwrap();
+        single_game_playtime(r.response)
+    }
+
+    #[test]
+    fn single_game_playtime_reads_the_live_shapes() {
+        // A playtester (live answer, extra fields ignored).
+        let p = parse(
+            r#"{"response":{"playtime_2weeks":170,"playtime_forever":175,"last_playtime":1795721888,"first_playtime":1787767474,"playtime_windows_forever":175}}"#,
+        );
+        assert_eq!(
+            p,
+            SingleGamePlaytime {
+                forever: 175,
+                two_weeks: 170,
+                last_played: Some(1795721888)
+            }
+        );
+        // A non-owner (live answer): no playtime at all.
+        let p = parse(r#"{"response":{}}"#);
+        assert_eq!((p.forever, p.two_weeks, p.last_played), (0, 0, None));
+        // No response object at all reads the same.
+        assert_eq!(parse("{}").forever, 0);
     }
 }

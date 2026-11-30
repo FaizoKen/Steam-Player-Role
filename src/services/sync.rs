@@ -12,7 +12,8 @@ use crate::models::condition::{group_id_forms, Condition, ConditionField, Condit
 const ACCOUNT_AGE_DAYS: &str = "FLOOR(EXTRACT(EPOCH FROM (now() - uc.account_created)) / 86400)";
 use crate::services::auth_gateway;
 use crate::services::condition_eval::{
-    evaluate_conditions, AppOwnershipRow, GameAchievementRow, UserCacheRow,
+    evaluate_conditions, AppOwnershipRow, AppPlaytimeRow, GameAchievementRow, PublisherData,
+    UserCacheRow,
 };
 use crate::AppState;
 
@@ -32,15 +33,16 @@ pub struct ConfigSyncEvent {
 }
 
 /// Linked members of a link's server whose cached data can't answer it yet:
-/// no ownership answer for an app the link checks with a publisher key
-/// (`$2`), or — for a game hidden from libraries (`$4`, playtests) — no
+/// no ownership answer (`$2`) or playtime answer (`$5`) for an app the
+/// link checks with a publisher key, or — for a game hidden from libraries (`$4`, playtests) — no
 /// entry yet and not read since the link last changed (`$3`). Queued 70 s
 /// out so the refresh worker's 60 s needs cache already knows the link's
 /// apps. Each member at most once per 10 minutes, never while their
 /// refreshes are backing off, and never pulled later than already due.
 ///
 /// Binds: `$1` member Discord ids, `$2` ownership app ids (text),
-/// `$3` link updated_at, `$4` hidden app ids.
+/// `$3` link updated_at, `$4` hidden app ids, `$5` key-playtime
+/// app ids (text).
 pub const PULL_FOR_LINK_SQL: &str = r#"
 UPDATE user_cache uc SET next_fetch_at = now() + make_interval(secs => 70)
   FROM linked_accounts la
@@ -52,6 +54,9 @@ UPDATE user_cache uc SET next_fetch_at = now() + make_interval(secs => 70)
         EXISTS (SELECT 1 FROM unnest($2::text[]) AS a(app)
                  WHERE NOT EXISTS (SELECT 1 FROM app_ownership_cache o
                                     WHERE o.steam_id = uc.steam_id AND o.app_id = a.app))
+     OR EXISTS (SELECT 1 FROM unnest($5::text[]) AS k(app)
+                 WHERE NOT EXISTS (SELECT 1 FROM app_playtime_cache c
+                                    WHERE c.steam_id = uc.steam_id AND c.app_id = k.app))
      OR (uc.library_visible AND uc.fetched_at < $3
          AND EXISTS (SELECT 1 FROM unnest($4::bigint[]) AS h(app)
                       WHERE NOT jsonb_path_exists(uc.owned_games, '$[*] ? (@.appid == $a)',
@@ -89,14 +94,14 @@ async fn pull_forward_for_link(
     changed_at: chrono::DateTime<chrono::Utc>,
     member_ids: &[String],
 ) -> Result<u64, AppError> {
-    let ownership_apps: Vec<String> = if has_publisher_key {
-        conditions
-            .iter()
-            .filter(|c| c.field == ConditionField::OwnsGame)
-            .filter_map(|c| c.app_id.clone())
-            .collect()
+    let (ownership_apps, playtime_apps): (Vec<String>, Vec<String>) = if has_publisher_key {
+        let apps = publisher_apps_of(conditions.iter());
+        (
+            apps.ownership.into_iter().collect(),
+            apps.playtime.into_iter().collect(),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let library_apps = link_library_apps(conditions);
     let hidden: Vec<i64> = if library_apps.is_empty() {
@@ -112,7 +117,7 @@ async fn pull_forward_for_link(
             .filter(|a| !seen.contains(a))
             .collect()
     };
-    if ownership_apps.is_empty() && hidden.is_empty() {
+    if ownership_apps.is_empty() && playtime_apps.is_empty() && hidden.is_empty() {
         return Ok(0);
     }
     let res = sqlx::query(PULL_FOR_LINK_SQL)
@@ -120,9 +125,79 @@ async fn pull_forward_for_link(
         .bind(&ownership_apps)
         .bind(changed_at)
         .bind(&hidden)
+        .bind(&playtime_apps)
         .execute(pool)
         .await?;
     Ok(res.rows_affected())
+}
+
+/// Apps a keyed link asks its publisher key about, as the conditions spell
+/// them: ownership for "owns the game", playtime for total / recent playtime.
+#[derive(Default)]
+struct PublisherApps {
+    ownership: HashSet<String>,
+    playtime: HashSet<String>,
+}
+
+fn publisher_apps_of<'a>(conditions: impl IntoIterator<Item = &'a Condition>) -> PublisherApps {
+    let mut apps = PublisherApps::default();
+    for c in conditions {
+        let Some(app) = c.app_id.clone() else {
+            continue;
+        };
+        match c.field {
+            ConditionField::OwnsGame => {
+                apps.ownership.insert(app);
+            }
+            ConditionField::GamePlaytime | ConditionField::RecentPlaytime => {
+                apps.playtime.insert(app);
+            }
+            _ => {}
+        }
+    }
+    apps
+}
+
+/// One member's cached publisher-key answers for the given apps. Only ever
+/// handed to the evaluator for links that have a key.
+async fn load_publisher_data(pool: &PgPool, steam_id: &str, apps: &PublisherApps) -> PublisherData {
+    let mut data = PublisherData::default();
+    for app_id in &apps.ownership {
+        if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String, bool)>(
+            "SELECT owns_app, permanent, owner_steam_id, site_license \
+             FROM app_ownership_cache WHERE steam_id = $1 AND app_id = $2",
+        )
+        .bind(steam_id)
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await
+        {
+            data.ownership.insert(
+                app_id.clone(),
+                AppOwnershipRow {
+                    owns_app: row.0,
+                    permanent: row.1,
+                    owner_steam_id: row.2,
+                    site_license: row.3,
+                },
+            );
+        }
+    }
+    for app_id in &apps.playtime {
+        if let Ok(Some((forever, two_weeks))) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT playtime_forever, playtime_2weeks \
+             FROM app_playtime_cache WHERE steam_id = $1 AND app_id = $2",
+        )
+        .bind(steam_id)
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await
+        {
+            data.playtime
+                .insert(app_id.clone(), AppPlaytimeRow { forever, two_weeks });
+        }
+    }
+    data
 }
 
 /// Sync roles for a single player across all guilds.
@@ -243,41 +318,15 @@ pub async fn sync_for_player(discord_id: &str, state: &AppState) -> Result<(), A
         }
     }
 
-    // Fetch partner-API ownership results for apps referenced by
-    // publisher-key role links (shared map; only applied to those links)
-    let ownership_app_ids: HashSet<String> = role_links
-        .iter()
-        .filter(|(_, _, _, _, publisher_key)| publisher_key.is_some())
-        .flat_map(|(_, _, _, conditions, _)| {
-            conditions
-                .iter()
-                .filter(|c| c.field == ConditionField::OwnsGame)
-                .filter_map(|c| c.app_id.clone())
-        })
-        .collect();
-
-    let mut app_ownership: HashMap<String, AppOwnershipRow> = HashMap::new();
-    for app_id in &ownership_app_ids {
-        if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String, bool)>(
-            "SELECT owns_app, permanent, owner_steam_id, site_license \
-             FROM app_ownership_cache WHERE steam_id = $1 AND app_id = $2",
-        )
-        .bind(&steam_id)
-        .bind(app_id)
-        .fetch_optional(pool)
-        .await
-        {
-            app_ownership.insert(
-                app_id.clone(),
-                AppOwnershipRow {
-                    owns_app: row.0,
-                    permanent: row.1,
-                    owner_steam_id: row.2,
-                    site_license: row.3,
-                },
-            );
-        }
-    }
+    // Partner-API answers (ownership, playtime) for apps referenced by
+    // publisher-key role links (shared; only applied to those links)
+    let keyed_apps = publisher_apps_of(
+        role_links
+            .iter()
+            .filter(|(_, _, _, _, publisher_key)| publisher_key.is_some())
+            .flat_map(|(_, _, _, conditions, _)| conditions.iter()),
+    );
+    let publisher_data = load_publisher_data(pool, &steam_id, &keyed_apps).await;
 
     // Batch fetch existing assignments
     let existing: HashSet<(String, String)> = sqlx::query_as::<_, (String, String)>(
@@ -305,8 +354,8 @@ pub async fn sync_for_player(discord_id: &str, state: &AppState) -> Result<(), A
 
     let mut actions: Vec<Action> = Vec::new();
     for (guild_id, role_id, api_token, conditions, publisher_key) in &role_links {
-        let ownership = publisher_key.as_ref().map(|_| &app_ownership);
-        let qualifies = evaluate_conditions(conditions, &user_cache, &game_achievements, ownership);
+        let publisher = publisher_key.as_ref().map(|_| &publisher_data);
+        let qualifies = evaluate_conditions(conditions, &user_cache, &game_achievements, publisher);
         let currently_assigned = existing.contains(&(guild_id.clone(), role_id.clone()));
         match (qualifies, currently_assigned) {
             (true, false) => actions.push(Action::Add {
@@ -748,33 +797,13 @@ pub async fn sync_for_role_link(
                 }
             }
 
-            let mut app_ownership: HashMap<String, AppOwnershipRow> = HashMap::new();
-            if use_publisher_ownership {
-                for app_id in &needed_app_ids {
-                    if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String, bool)>(
-                        "SELECT owns_app, permanent, owner_steam_id, site_license \
-                         FROM app_ownership_cache WHERE steam_id = $1 AND app_id = $2",
-                    )
-                    .bind(&steam_id)
-                    .bind(app_id)
-                    .fetch_optional(pool)
-                    .await
-                    {
-                        app_ownership.insert(
-                            app_id.clone(),
-                            AppOwnershipRow {
-                                owns_app: row.0,
-                                permanent: row.1,
-                                owner_steam_id: row.2,
-                                site_license: row.3,
-                            },
-                        );
-                    }
-                }
-            }
-
-            let ownership = use_publisher_ownership.then_some(&app_ownership);
-            if evaluate_conditions(&conditions, &uc, &achievements, ownership) {
+            let publisher = if publisher_key.is_some() {
+                let apps = publisher_apps_of(conditions.iter());
+                Some(load_publisher_data(pool, &steam_id, &apps).await)
+            } else {
+                None
+            };
+            if evaluate_conditions(&conditions, &uc, &achievements, publisher.as_ref()) {
                 qualifying_ids.push(discord_id);
                 if qualifying_ids.len() >= user_limit {
                     break;
@@ -1023,33 +1052,13 @@ pub async fn preview_matching_count(
             }
         }
 
-        let mut app_ownership: HashMap<String, AppOwnershipRow> = HashMap::new();
-        if use_publisher_ownership {
-            for app_id in &needed_app_ids {
-                if let Ok(Some(row)) = sqlx::query_as::<_, (bool, bool, String, bool)>(
-                    "SELECT owns_app, permanent, owner_steam_id, site_license \
-                     FROM app_ownership_cache WHERE steam_id = $1 AND app_id = $2",
-                )
-                .bind(&steam_id)
-                .bind(app_id)
-                .fetch_optional(pool)
-                .await
-                {
-                    app_ownership.insert(
-                        app_id.clone(),
-                        AppOwnershipRow {
-                            owns_app: row.0,
-                            permanent: row.1,
-                            owner_steam_id: row.2,
-                            site_license: row.3,
-                        },
-                    );
-                }
-            }
-        }
-
-        let ownership = use_publisher_ownership.then_some(&app_ownership);
-        if evaluate_conditions(conditions, &uc, &achievements, ownership) {
+        let publisher = if has_publisher_key {
+            let apps = publisher_apps_of(conditions.iter());
+            Some(load_publisher_data(pool, &steam_id, &apps).await)
+        } else {
+            None
+        };
+        if evaluate_conditions(conditions, &uc, &achievements, publisher.as_ref()) {
             matching += 1;
         }
     }

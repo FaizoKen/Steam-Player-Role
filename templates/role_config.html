@@ -332,6 +332,9 @@ function normVal(f,v){
   if(f.kind==='bool') return v===true||v==='true';
   return String(v==null?'':v).trim();
 }
+// Conditions a publisher key improves: ownership, and total / recent playtime.
+const KEY_FIELDS=['ownsGame','gamePlaytime','recentPlaytime'];
+function takesKey(k){ return KEY_FIELDS.includes(k); }
 function normKey(field,operator,value,value_end,app_id,pk){
   const f=fieldByKey(field);
   if(!f) return 'UNSET';
@@ -339,7 +342,7 @@ function normKey(field,operator,value,value_end,app_id,pk){
   return JSON.stringify({f:field, o:op, v:normVal(f,value),
     ve:(op==='between'?numOrNull(value_end):null),
     a:(f.cat==='game'?String(app_id||'').trim():null),
-    pk:(f.key==='ownsGame'?pk:null)});
+    pk:(takesKey(f.key)?pk:null)});
 }
 function baselineKey(){
   const c=state.config||{};
@@ -375,7 +378,7 @@ function validationError(){
     return 'Country code is 2 letters, e.g. US.';
   if(f.key==='inGroup' && !/^[0-9]+$/.test(String(e.value||'').trim()))
     return 'A Steam group ID is a number — copy it from your group’s memberslistxml page.';
-  if(f.key==='ownsGame' && state._pk && state._pk!==SECRET_MASK
+  if(takesKey(f.key) && state._pk && state._pk!==SECRET_MASK
      && !/^[0-9a-fA-F]{32}$/.test(state._pk.trim()))
     return 'Publisher key must be 32 hex characters (or leave it blank).';
   return null;
@@ -399,10 +402,8 @@ function buildPayload(){
       out.value_num_game=numOrNull(e.value);
       if(e.operator==='between') out.value_end_game=numOrNull(e.value_end);
     }
-    if(f.key==='ownsGame'){
-      out.value_bool_game=(e.value===true||e.value==='true')?'true':'false';
-      out.publisher_key=state._pk;
-    }
+    if(f.key==='ownsGame') out.value_bool_game=(e.value===true||e.value==='true')?'true':'false';
+    if(takesKey(f.key)) out.publisher_key=state._pk;
     if(f.key==='hasAchievement') out.value_achievement=String(e.value||'').trim();
   } else {
     out.condition_field_account=f.key;
@@ -427,19 +428,28 @@ function appIdBlock(){
     <span class="hint">It’s the number in the game’s store page URL:
       store.steampowered.com/app/<b>730</b>/…</span></div></div>`;
 }
-function pubKeyBlock(){
+function pubKeyBlock(kind){
+  const intro = kind==='playtime'
+    ? `By default we read playtime from each member’s <b>public</b> Steam library.
+        Members who set their “Game details” to private can’t be counted, and Steam
+        leaves playtests out of libraries, so only a playtest’s last two weeks show.
+        A publisher key reads playtime through Steam’s partner API instead.`
+    : `By default we check each member’s <b>public</b> Steam library.
+        If a member sets their “Game details” to private, we can’t see their games,
+        so they won’t get the role even if they own yours. A publisher key fixes
+        that: ownership is verified through Steam’s partner API instead.`;
+  const points = kind==='playtime'
+    ? ['Counts members who keep their game details private',
+       'Reads playtests in full, not just the last two weeks',
+       'Private members still show as “Private” on the public player list']
+    : ['Works even when members keep their game details private',
+       'Counts the member’s own access — excludes Family Sharing and PC cafés',
+       'Playtest access counts too (free weekends count while they last)'];
   return `<div class="extra"><details class="pk" id="pkbox" ${state._pkOpen?'open':''}>
     <summary>Optional: Steamworks publisher key (for game developers)</summary>
     <div class="pkb">
-      <p class="pk-p">By default we check each member’s <b>public</b> Steam library.
-        If a member sets their “Game details” to private, we can’t see their games,
-        so they won’t get the role even if they own yours. A publisher key fixes
-        that: ownership is verified through Steam’s partner API instead.</p>
-      <ul class="pk-list">
-        <li>Works even when members keep their game details private</li>
-        <li>Counts the member’s own access — excludes Family Sharing and PC cafés</li>
-        <li>Playtest access counts too (free weekends count while they last)</li>
-      </ul>
+      <p class="pk-p">${intro}</p>
+      <ul class="pk-list">${points.map(t=>`<li>${t}</li>`).join('')}</ul>
       <div class="pk-how"><b>How to get your key</b> (free, ~2 minutes — needs
         Steamworks admin access):
         <ol>
@@ -456,11 +466,11 @@ function pubKeyBlock(){
       <input type="password" id="pk" autocomplete="off"
         placeholder="Paste your 32-character key — or leave blank for the normal library check"
         value="${esc(state._pk)}">
-      <span class="hint">Treat the key like a password — after saving it’s stored
-        securely and never shown again. Type a new key to replace a stored one;
+      <span class="hint">Treat the key like a password — after saving it’s kept on
+        our server and never shown again. Type a new key to replace a stored one;
         clear the field to remove it.</span>
       <span class="hint">Not the game’s developer or publisher? Just leave this
-        blank — the normal library check works for most servers.</span>
+        blank — the normal library reading works for most servers.</span>
     </div>
   </details></div>`;
 }
@@ -478,7 +488,7 @@ function render(){
   let extra='';
   if(cur==='owns') extra=appIdBlock()+pubKeyBlock();
   else if(cur==='hours') extra=appIdBlock()+`<div class="extra"><div class="inline">Played at least
-    <input type="number" id="nhours" min="0" value="${esc(state._n.hours)}"> hours (lifetime)</div></div>`;
+    <input type="number" id="nhours" min="0" value="${esc(state._n.hours)}"> hours (lifetime)</div></div>`+pubKeyBlock('playtime');
   else if(cur==='level') extra=`<div class="extra"><div class="inline">Steam level at least
     <input type="number" id="nlevel" min="0" value="${esc(state._n.level)}"></div></div>`;
   else if(cur==='age') extra=`<div class="extra"><div class="inline">Account at least
@@ -594,7 +604,7 @@ function renderRule(){
     <div class="cond"><select class="t">${tsel}</select>${mid}
       <div class="hint">${esc(f.help||'')}</div></div>
     ${f.cat==='game'?appIdBlock().replace('class="extra"','class="extra" style="margin-top:8px"'):''}
-    ${f.key==='ownsGame'?pubKeyBlock():''}
+    ${takesKey(f.key)?pubKeyBlock(f.key==='ownsGame'?'owns':'playtime'):''}
   </div>`;
   box.querySelector('.t').onchange=ev=>{
     const nf=fieldByKey(ev.target.value); state._edit.field=nf.key;

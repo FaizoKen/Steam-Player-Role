@@ -43,32 +43,63 @@ pub fn owns_via_publisher(o: &AppOwnershipRow, steam_id: &str) -> bool {
     o.owns_app && o.owner_steam_id == steam_id && !o.site_license
 }
 
+/// Row from app_playtime_cache (partner-API GetSingleGamePlaytime), minutes.
+pub struct AppPlaytimeRow {
+    pub forever: i64,
+    pub two_weeks: i64,
+}
+
+/// What a role link's publisher key has told us about one member, keyed by
+/// the app id as the link's condition spells it.
+#[derive(Default)]
+pub struct PublisherData {
+    pub ownership: HashMap<String, AppOwnershipRow>,
+    pub playtime: HashMap<String, AppPlaytimeRow>,
+}
+
 /// Evaluate all conditions against cached data. All must pass (AND logic).
 /// An empty condition list is treated as "unconfigured" and grants no role.
 ///
-/// `publisher_ownership` must only be `Some` for role links that have a
-/// publisher key configured — OwnsGame then prefers the partner-API result
-/// (keyed by app_id) over the public library, falling back to the library
-/// for apps not yet cached.
+/// `publisher` must only be `Some` for role links that have a publisher
+/// key configured. "Owns the game" then prefers the partner-API ownership
+/// answer, and total / recent playtime prefer the partner-API playtime
+/// (which covers private libraries and playtests); each falls back to the
+/// library for apps the key hasn't answered for yet. A link without a key
+/// never sees another link's key data.
 pub fn evaluate_conditions(
     conditions: &[Condition],
     user_cache: &UserCacheRow,
     game_achievements: &HashMap<String, GameAchievementRow>,
-    publisher_ownership: Option<&HashMap<String, AppOwnershipRow>>,
+    publisher: Option<&PublisherData>,
 ) -> bool {
     if conditions.is_empty() {
         return false;
     }
     conditions
         .iter()
-        .all(|c| evaluate_single(c, user_cache, game_achievements, publisher_ownership))
+        .all(|c| evaluate_single(c, user_cache, game_achievements, publisher))
+}
+
+/// Minutes from the library entry for an app (`field` is playtime_forever or
+/// playtime_2weeks); 0 when the library doesn't list it.
+fn library_minutes(uc: &UserCacheRow, app_id: &str, field: &str) -> i64 {
+    let app_id_num: i64 = app_id.trim().parse().unwrap_or(0);
+    uc.owned_games
+        .as_array()
+        .and_then(|games| {
+            games
+                .iter()
+                .find(|g| g["appid"].as_i64() == Some(app_id_num))
+                .and_then(|g| g[field].as_i64())
+        })
+        .unwrap_or(0)
 }
 
 fn evaluate_single(
     condition: &Condition,
     uc: &UserCacheRow,
     achievements: &HashMap<String, GameAchievementRow>,
-    publisher_ownership: Option<&HashMap<String, AppOwnershipRow>>,
+    publisher: Option<&PublisherData>,
 ) -> bool {
     match &condition.field {
         ConditionField::OwnsGame => {
@@ -77,7 +108,7 @@ fn evaluate_single(
                 None => return false,
             };
             let expected = condition.value.as_bool().unwrap_or(true);
-            let owns = match publisher_ownership.and_then(|m| m.get(app_id.as_str())) {
+            let owns = match publisher.and_then(|p| p.ownership.get(app_id.as_str())) {
                 // Partner-API result: works with private libraries.
                 Some(o) => owns_via_publisher(o, &uc.steam_id),
                 None => {
@@ -96,17 +127,10 @@ fn evaluate_single(
                 Some(id) => id,
                 None => return false,
             };
-            let app_id_num: i64 = app_id.parse().unwrap_or(0);
-            let playtime_minutes = uc
-                .owned_games
-                .as_array()
-                .and_then(|games| {
-                    games
-                        .iter()
-                        .find(|g| g["appid"].as_i64() == Some(app_id_num))
-                        .and_then(|g| g["playtime_forever"].as_i64())
-                })
-                .unwrap_or(0);
+            let playtime_minutes = match publisher.and_then(|p| p.playtime.get(app_id.as_str())) {
+                Some(p) => p.forever,
+                None => library_minutes(uc, app_id, "playtime_forever"),
+            };
             let playtime_hours = playtime_minutes / 60;
             let expected = condition.value.as_i64().unwrap_or(0);
             compare(
@@ -121,17 +145,10 @@ fn evaluate_single(
                 Some(id) => id,
                 None => return false,
             };
-            let app_id_num: i64 = app_id.parse().unwrap_or(0);
-            let playtime_minutes = uc
-                .owned_games
-                .as_array()
-                .and_then(|games| {
-                    games
-                        .iter()
-                        .find(|g| g["appid"].as_i64() == Some(app_id_num))
-                        .and_then(|g| g["playtime_2weeks"].as_i64())
-                })
-                .unwrap_or(0);
+            let playtime_minutes = match publisher.and_then(|p| p.playtime.get(app_id.as_str())) {
+                Some(p) => p.two_weeks,
+                None => library_minutes(uc, app_id, "playtime_2weeks"),
+            };
             let playtime_hours = playtime_minutes / 60;
             let expected = condition.value.as_i64().unwrap_or(0);
             compare(
@@ -606,11 +623,7 @@ mod tests {
         }]
     }
 
-    fn publisher_ownership(
-        owns_app: bool,
-        permanent: bool,
-        owner_steam_id: &str,
-    ) -> HashMap<String, AppOwnershipRow> {
+    fn publisher_ownership(owns_app: bool, permanent: bool, owner_steam_id: &str) -> PublisherData {
         publisher_ownership_full(owns_app, permanent, owner_steam_id, false)
     }
 
@@ -619,7 +632,7 @@ mod tests {
         permanent: bool,
         owner_steam_id: &str,
         site_license: bool,
-    ) -> HashMap<String, AppOwnershipRow> {
+    ) -> PublisherData {
         let mut map = HashMap::new();
         map.insert(
             "730".to_string(),
@@ -630,7 +643,10 @@ mod tests {
                 site_license,
             },
         );
-        map
+        PublisherData {
+            ownership: map,
+            playtime: HashMap::new(),
+        }
     }
 
     #[test]
@@ -706,7 +722,7 @@ mod tests {
     fn test_publisher_ownership_missing_app_falls_back_to_library() {
         // Publisher key configured but no cached result for this app yet —
         // fall back to the public library, which has the game.
-        let ownership: HashMap<String, AppOwnershipRow> = HashMap::new();
+        let ownership = PublisherData::default();
         assert!(evaluate_conditions(
             &owns_game_condition(true),
             &sample_user_cache(),
@@ -724,6 +740,78 @@ mod tests {
             &private_library_user_cache(),
             &sample_achievements(),
             None
+        ));
+    }
+
+    fn playtime_condition(field: ConditionField, hours: i64) -> Vec<Condition> {
+        vec![Condition {
+            field,
+            operator: ConditionOperator::Gte,
+            value: json!(hours),
+            value_end: None,
+            app_id: Some("730".to_string()),
+        }]
+    }
+
+    fn key_playtime(forever: i64, two_weeks: i64) -> PublisherData {
+        let mut playtime = HashMap::new();
+        playtime.insert("730".to_string(), AppPlaytimeRow { forever, two_weeks });
+        PublisherData {
+            ownership: HashMap::new(),
+            playtime,
+        }
+    }
+
+    #[test]
+    fn test_key_playtime_reads_private_libraries() {
+        // Game details private: the library says nothing, the key says 150 h.
+        let key = key_playtime(9_000, 300);
+        let total = playtime_condition(ConditionField::GamePlaytime, 100);
+        let recent = playtime_condition(ConditionField::RecentPlaytime, 4);
+        assert!(evaluate_conditions(
+            &total,
+            &private_library_user_cache(),
+            &sample_achievements(),
+            Some(&key)
+        ));
+        assert!(evaluate_conditions(
+            &recent,
+            &private_library_user_cache(),
+            &sample_achievements(),
+            Some(&key)
+        ));
+        // A link without the key can't use it.
+        assert!(!evaluate_conditions(
+            &total,
+            &private_library_user_cache(),
+            &sample_achievements(),
+            None
+        ));
+    }
+
+    #[test]
+    fn test_key_playtime_is_preferred_over_the_library() {
+        // The library says 200 h; the key's answer (1 h) decides.
+        let key = key_playtime(60, 0);
+        let total = playtime_condition(ConditionField::GamePlaytime, 100);
+        assert!(!evaluate_conditions(
+            &total,
+            &sample_user_cache(),
+            &sample_achievements(),
+            Some(&key)
+        ));
+    }
+
+    #[test]
+    fn test_key_without_playtime_answer_falls_back_to_library() {
+        // Key configured, no answer cached yet: the library's 200 h count.
+        let key = PublisherData::default();
+        let total = playtime_condition(ConditionField::GamePlaytime, 100);
+        assert!(evaluate_conditions(
+            &total,
+            &sample_user_cache(),
+            &sample_achievements(),
+            Some(&key)
         ));
     }
 

@@ -43,7 +43,8 @@ use crate::models::condition::{Condition, ConditionField};
 use crate::services::auth_gateway;
 use crate::services::quota::Class;
 use crate::services::steam_api::{
-    OwnedGame, OwnedGamesResult, PlayerBan, PlayerSummary, SteamGroup, SUMMARY_BATCH_MAX,
+    OwnedGame, OwnedGamesResult, PlayerBan, PlayerSummary, SingleGamePlaytime, SteamGroup,
+    SUMMARY_BATCH_MAX,
 };
 use crate::services::sync::PlayerSyncEvent;
 use crate::AppState;
@@ -123,6 +124,10 @@ struct RefreshNeeds {
     achievement_apps: HashMap<String, HashSet<String>>,
     /// (app_id, publisher_key) → guilds whose links own that pair.
     ownership_pairs: HashMap<(String, String), HashSet<String>>,
+    /// (app_id, publisher_key) → guilds whose links condition on that app's
+    /// total or recent playtime with that key: read per member through the
+    /// partner API (GetSingleGamePlaytime) on the key's own budget.
+    playtime_pairs: HashMap<(String, String), HashSet<String>>,
     /// app id → guilds whose links read it from libraries (owns the game,
     /// total or recent playtime).
     library_apps: HashMap<i64, HashSet<String>>,
@@ -163,9 +168,17 @@ impl RefreshNeeds {
                                 .insert(guild_id.clone());
                         }
                     }
-                    ConditionField::GamePlaytime
-                    | ConditionField::RecentPlaytime
-                    | ConditionField::TotalGamesOwned => needs.need_games = true,
+                    ConditionField::GamePlaytime | ConditionField::RecentPlaytime => {
+                        needs.need_games = true;
+                        if let (Some(app_id), Some(key)) = (&c.app_id, publisher_key) {
+                            needs
+                                .playtime_pairs
+                                .entry((app_id.clone(), key.clone()))
+                                .or_default()
+                                .insert(guild_id.clone());
+                        }
+                    }
+                    ConditionField::TotalGamesOwned => needs.need_games = true,
                     ConditionField::SteamLevel => needs.need_level = true,
                     ConditionField::InGroup => needs.need_groups = true,
                     ConditionField::AchievementCount
@@ -201,6 +214,7 @@ impl RefreshNeeds {
     fn needs_guild_scope(&self) -> bool {
         !self.achievement_apps.is_empty()
             || !self.ownership_pairs.is_empty()
+            || !self.playtime_pairs.is_empty()
             || !self.hidden_apps.is_empty()
     }
 
@@ -726,6 +740,53 @@ async fn refresh_user(
         HashSet::new()
     };
 
+    // Playtime through a publisher key, for guilds whose link has one on a
+    // total / recent playtime condition. Answers for private libraries and
+    // playtests too. Stored for keyed links only (app_playtime_cache); one
+    // call per app per member. Like ownership, these draw from the key's own
+    // governor, and a failure only skips this app (old answer keeps serving).
+    let mut key_playtime: HashMap<i64, SingleGamePlaytime> = HashMap::new();
+    for ((app_id, publisher_key), guilds) in &needs.playtime_pairs {
+        if !guilds.iter().any(|g| user_guilds.contains(g)) {
+            continue;
+        }
+        let Some(app) = parse_library_app_id(app_id) else {
+            continue;
+        };
+        if key_playtime.contains_key(&app) {
+            continue;
+        }
+        let pub_quota = state.publisher_quotas.for_key(publisher_key).await;
+        match client
+            .get_single_game_playtime(&user.steam_id, app_id, publisher_key, &pub_quota)
+            .await
+        {
+            Ok(pt) => {
+                sqlx::query(
+                    "INSERT INTO app_playtime_cache (steam_id, app_id, playtime_forever, playtime_2weeks, last_played, fetched_at) \
+                     VALUES ($1, $2, $3, $4, to_timestamp($5), now()) \
+                     ON CONFLICT (steam_id, app_id) DO UPDATE SET \
+                     playtime_forever = $3, playtime_2weeks = $4, last_played = to_timestamp($5), fetched_at = now()",
+                )
+                .bind(&user.steam_id)
+                .bind(app_id)
+                .bind(pt.forever)
+                .bind(pt.two_weeks)
+                .bind(pt.last_played.map(|t| t as f64))
+                .execute(&state.pool)
+                .await?;
+                key_playtime.insert(app, pt);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    steam_id = user.steam_id,
+                    app_id,
+                    "GetSingleGamePlaytime failed: {e}"
+                );
+            }
+        }
+    }
+
     // Games Steam keeps out of libraries (playtests). A library that does
     // list one marks it seen for good; for the rest, the member's entry
     // comes from recently played, scoped to the guilds that use the game.
@@ -754,28 +815,37 @@ async fn refresh_user(
             .map(|(app, _)| *app)
             .collect();
         if !hidden_here.is_empty() {
-            let recent = match client
-                .get_recently_played_games(&user.steam_id, class)
-                .await
-            {
-                Ok(r) => Some(r),
-                Err(e @ AppError::QuotaExhausted { .. }) => return Err(e),
-                Err(e) => {
-                    // Keep the last known entries; a blip must not drop a role.
-                    tracing::warn!(
-                        steam_id = user.steam_id,
-                        "Recently played games failed: {e}"
-                    );
-                    None
-                }
-            };
             let previous = previous_entries(&state.pool, &user.steam_id, &hidden_here).await?;
-            o.games = merge_hidden_apps(
-                std::mem::take(&mut o.games),
-                recent.as_deref(),
-                &previous,
-                &hidden_here,
-            );
+            let mut games = std::mem::take(&mut o.games);
+            // A key's answer is the better source: it covers members who
+            // haven't played in two weeks. Those apps skip recently played.
+            let (by_key, rest): (HashSet<i64>, HashSet<i64>) = hidden_here
+                .iter()
+                .copied()
+                .partition(|app| key_playtime.contains_key(app));
+            if !by_key.is_empty() {
+                let entries = key_playtime_entries(&key_playtime, &by_key);
+                games = merge_hidden_apps(games, Some(entries.as_slice()), &previous, &by_key);
+            }
+            if !rest.is_empty() {
+                let recent = match client
+                    .get_recently_played_games(&user.steam_id, class)
+                    .await
+                {
+                    Ok(r) => Some(r),
+                    Err(e @ AppError::QuotaExhausted { .. }) => return Err(e),
+                    Err(e) => {
+                        // Keep the last known entries; a blip must not drop a role.
+                        tracing::warn!(
+                            steam_id = user.steam_id,
+                            "Recently played games failed: {e}"
+                        );
+                        None
+                    }
+                };
+                games = merge_hidden_apps(games, recent.as_deref(), &previous, &rest);
+            }
+            o.games = games;
         }
     }
 
@@ -879,6 +949,9 @@ async fn refresh_user(
         is_game_banned,
         &country_code,
     );
+    // Key playtime for a private library never reaches owned_games, so fold
+    // it in here: changing hours must keep the member on the fast cadence.
+    let new_hash = with_key_playtime(new_hash, &key_playtime);
     let streak = if new_hash == user.prev_hash {
         (user.prev_streak + 1).min(100)
     } else {
@@ -1038,6 +1111,45 @@ async fn previous_entries(
         .collect())
 }
 
+/// Library-shaped entries from key answers, for the given apps. An app
+/// never played (0 minutes) gets none: an entry would read as owning it.
+fn key_playtime_entries(
+    key_playtime: &HashMap<i64, SingleGamePlaytime>,
+    apps: &HashSet<i64>,
+) -> Vec<OwnedGame> {
+    let mut out: Vec<OwnedGame> = apps
+        .iter()
+        .filter_map(|app| {
+            let pt = key_playtime.get(app)?;
+            (pt.forever > 0).then(|| OwnedGame {
+                appid: *app,
+                name: None,
+                playtime_forever: Some(pt.forever),
+                playtime_2weeks: Some(pt.two_weeks),
+            })
+        })
+        .collect();
+    out.sort_by_key(|g| g.appid);
+    out
+}
+
+/// The stability hash with this refresh's key playtime folded in (hours,
+/// like the library part). Unchanged when there is none, so members
+/// without a keyed link keep their streaks.
+fn with_key_playtime(hash: String, key_playtime: &HashMap<i64, SingleGamePlaytime>) -> String {
+    if key_playtime.is_empty() {
+        return hash;
+    }
+    let mut parts: Vec<String> = key_playtime
+        .iter()
+        .map(|(app, pt)| format!("{app}:{}:{}", pt.forever / 60, pt.two_weeks / 60))
+        .collect();
+    parts.sort();
+    hex::encode(Sha256::digest(
+        format!("{hash}\nkeyplay={}", parts.join(",")).as_bytes(),
+    ))
+}
+
 /// Add hidden apps' entries to a library answer.
 ///
 /// - Played in the last two weeks: the recently-played entry (lifetime
@@ -1141,6 +1253,77 @@ mod tests {
             playtime_forever: forever,
             playtime_2weeks: two_weeks,
         }
+    }
+
+    fn spt(forever: i64, two_weeks: i64) -> SingleGamePlaytime {
+        SingleGamePlaytime {
+            forever,
+            two_weeks,
+            last_played: None,
+        }
+    }
+
+    #[test]
+    fn keyed_playtime_conditions_become_playtime_pairs() {
+        let cond = |field: ConditionField| Condition {
+            field,
+            operator: ConditionOperator::Gte,
+            value: json!(2),
+            value_end: None,
+            app_id: Some("5060120".into()),
+        };
+        let rows = vec![
+            (
+                "g1".to_string(),
+                vec![cond(ConditionField::RecentPlaytime)],
+                Some("KEY".to_string()),
+            ),
+            (
+                "g2".to_string(),
+                vec![cond(ConditionField::GamePlaytime)],
+                None,
+            ),
+        ];
+        let needs = RefreshNeeds::from_rows(&rows);
+        assert_eq!(needs.playtime_pairs.len(), 1);
+        let guilds = &needs.playtime_pairs[&("5060120".to_string(), "KEY".to_string())];
+        assert!(guilds.contains("g1") && !guilds.contains("g2"));
+        assert!(needs.ownership_pairs.is_empty());
+        assert!(needs.needs_guild_scope());
+    }
+
+    #[test]
+    fn key_playtime_entries_skip_never_played() {
+        let mut kp = HashMap::new();
+        kp.insert(5060120, spt(175, 170));
+        kp.insert(999, spt(0, 0));
+        let apps: HashSet<i64> = [5060120, 999].into_iter().collect();
+        let e = key_playtime_entries(&kp, &apps);
+        assert_eq!(e.len(), 1);
+        assert_eq!(
+            (e[0].appid, e[0].playtime_forever, e[0].playtime_2weeks),
+            (5060120, Some(175), Some(170))
+        );
+        // Merged like a recently-played entry, and kept when 2 weeks pass.
+        let hidden: HashSet<i64> = [5060120].into_iter().collect();
+        let merged = merge_hidden_apps(vec![], Some(e.as_slice()), &[], &hidden);
+        assert_eq!(merged[0].playtime_forever, Some(175));
+    }
+
+    #[test]
+    fn key_playtime_changes_the_hash_only_when_present() {
+        let base = "abc".to_string();
+        assert_eq!(with_key_playtime(base.clone(), &HashMap::new()), base);
+        let mut a = HashMap::new();
+        a.insert(5060120, spt(175, 170));
+        let mut b = HashMap::new();
+        b.insert(5060120, spt(175 + 61, 170 + 61));
+        let mut c = HashMap::new();
+        c.insert(5060120, spt(176, 171)); // same hours
+        let ha = with_key_playtime(base.clone(), &a);
+        assert_ne!(ha, base);
+        assert_ne!(ha, with_key_playtime(base.clone(), &b));
+        assert_eq!(ha, with_key_playtime(base, &c));
     }
 
     #[test]

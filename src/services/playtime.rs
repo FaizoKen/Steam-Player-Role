@@ -89,6 +89,8 @@ pub async fn guild_app_ids(pool: &PgPool, guild_id: &str) -> Result<Vec<i64>, Ap
 /// Display names for `app_ids`, read from any of the given members'
 /// libraries (GetOwnedGames returns names). A game none of them owns has no
 /// name here; callers fall back to an event's stored name, then the id.
+/// Entries without a name (built from a publisher key's playtime answer) are
+/// skipped, so one nameless entry can't hide the name another member has.
 pub const GAME_NAMES_SQL: &str = r#"
 SELECT a.app_id,
        (SELECT jsonb_path_query_first(uc.owned_games, '$[*] ? (@.appid == $a).name',
@@ -96,7 +98,8 @@ SELECT a.app_id,
           FROM linked_accounts la
           JOIN user_cache uc ON uc.steam_id = la.steam_id
          WHERE la.discord_id = ANY($2)
-           AND uc.owned_games @> jsonb_build_array(jsonb_build_object('appid', a.app_id))
+           AND jsonb_path_exists(uc.owned_games, '$[*] ? (@.appid == $a && @.name.type() == "string")',
+                                 jsonb_build_object('a', a.app_id))
          LIMIT 1) AS name
   FROM unnest($1::bigint[]) AS a(app_id)
 "#;
